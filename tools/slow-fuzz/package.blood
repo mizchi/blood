@@ -1,0 +1,7 @@
+/// `slow-fuzz`: searches for programs that the Blood compiler is slow on. It builds random programs
+/// from parts, grows them, and keeps the ones whose time grows faster than their source.
+Package {
+    name: "slow_fuzz"
+    src: "src"
+    entry: "slow_fuzz.main"
+}

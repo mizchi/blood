@@ -1,0 +1,362 @@
+/// The search, its report, and the command line.
+namespace slow_fuzz
+
+pub const VERSION: str = "0.1.0"
+
+pub const ABOUT: str = "Searches for programs the Blood compiler is slow on: builds random programs from parts, grows them, and keeps the ones whose time grows faster than their source.\nExit status: 0 when nothing slow was found, 1 when something was, 2 when the run could not start."
+
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(value_name: "OP", default: "check", help: "What to time: check, build, or a check after an edit: body, const, add (a function) or error (a type error)")
+    pub op: str
+    @cli.Command(value_name: "SEC", default: "120", help: "Stop starting new programs after this long")
+    pub time: u64
+    @cli.Command(value_name: "N", default: "1", help: "Seed of the random programs")
+    pub seed: u64
+    @cli.Command(value_name: "KIB", default: "64", help: "Source size programs are grown to; findings are timed at twice this too")
+    pub kib: u64
+    @cli.Command(value_name: "SEC", default: "10", help: "Time limit of one compiler run")
+    pub timeout: u64
+    @cli.Command(value_name: "GIB", default: "3", help: "Address space one compiler run may use")
+    pub memory: u64
+    @cli.Command(value_name: "N", default: "4", help: "Compiler runs at once while searching; findings are timed one at a time")
+    pub jobs: u64
+    @cli.Command(value_name: "DIR", default: ".blood/slow-fuzz", help: "Where to write each finding as a package with its recipe")
+    pub out: str
+    @cli.Command(value_name: "FILE", help: "Time this recipe.json again instead of searching (repeatable)")
+    pub replay: Vec<str>
+    @cli.Command(help: "Only check that every part makes a valid program")
+    pub parts: bool
+    @cli.Command(help: "Write one JSON report to stdout")
+    pub json: bool
+    @cli.Command(value_name: "BIN", default: "blood", help: "The blood compiler to run")
+    pub blood: str
+}
+
+/// Why a run could not start, in words for the user.
+pub struct Fault { pub message: str }
+
+/// One timed size of a finding.
+@derive(std.Json)
+pub struct Point { pub n: u64, pub bytes: u64, pub ending: Ending, pub ms: u64, pub peak_mib: u64, pub allocs: u64 }
+
+@derive(std.Json)
+pub struct Finding {
+    /// The recipe in one line.
+    pub shape: str
+    pub verdict: Verdict
+    pub points: Vec<Point>
+    /// The directory with the program and `recipe.json`.
+    pub dir: str
+}
+
+/// A recipe the compiler refused, with the code it gave.
+@derive(std.Json)
+pub struct Refusal { pub code: str, pub shape: str }
+
+/// What one part costs per KiB of source when it is repeated on its own.
+@derive(std.Json)
+pub struct Cost { pub part: str, pub us_per_kib: u64 }
+
+@derive(std.Json)
+pub struct Report {
+    pub schema_version: u64 = 1
+    pub op: Op
+    /// The cost of every `Op` before any program is large.
+    pub floors: Vec<Floor> = []
+    pub tried: u64 = 0
+    pub findings: Vec<Finding> = []
+    /// Programs that are fine when small and refused when large, one per code.
+    pub limits: Vec<Refusal> = []
+    /// Programs the generator got wrong.
+    pub invalid: Vec<Refusal> = []
+    pub costs: Vec<Cost> = []
+}
+
+pub fn points_of(p: Probe) -> Vec<Point> {
+    [Point { n: s.n, bytes: s.bytes, ending: s.ending.clone(), ms: s.us / 1000, peak_mib: s.peak_kib / 1024, allocs: s.allocs } for s in p.samples]
+}
+
+/// `1.96` for a power, without the digits that are only noise.
+priv fn short(x: f64) -> str {
+    let hundredths = (x * 100.0 + 0.5).to_u64()
+    let rest = hundredths % 100
+    "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+pub fn Verdict.text(v: Verdict) -> str {
+    match v {
+        .Fine => "grows with its source",
+        .Slow { power, stage } => "time grows as size^${short(power)}, mostly in `$stage`",
+        .TimedOut => "ran past the time limit",
+        .OutOfMemory(at) => "ran out of memory: $at",
+        .Crashed(why) => "the compiler crashed: ${why.lines().get_cloned(0) ?? ""}",
+        .Limit(code) => "refused when large: $code",
+        .Invalid(code) => "refused at any size: $code",
+    }
+}
+
+/// Microseconds per KiB at the largest finished size, which orders findings from worst to mildest.
+pub fn Finding.cost(f: Finding) -> u64 {
+    let worst: u64 = 0
+    for p in f.points { if p.ending is .Done { worst = p.ms * 1000 * 1024 / p.bytes } }
+    worst
+}
+
+/// A finding as printed: what it is, its timings, and where its program went.
+pub fn Finding.text(f: Finding) -> str {
+    let out = "${f.shape}\n  ${f.verdict.text()}\n"
+    for p in f.points {
+        let what = match p.ending {
+            .Done => "${p.ms} ms  ${p.peak_mib} MiB",
+            .Refused(code) => "refused: $code",
+            .TimedOut => "over ${p.ms / 1000} s",
+            .OutOfMemory(_) => "out of memory",
+            .Crashed(_) => "crashed",
+        }
+        out.push("  n=${p.n}  ${p.bytes / 1024} KiB  $what\n")
+    }
+    if !f.dir.is_empty() { out.push("  ${f.dir}\n") }
+    out
+}
+
+/// What to report for a curve whose recipe was first judged as `first`. A crash comes before any
+/// growth, and growth before a size that merely took too long.
+pub fn Probe.outcome(p: Probe, first: Verdict) -> Verdict {
+    match p.verdict() { .Crashed(why) => .Crashed(why), _ => p.growth() ?? first.clone() }
+}
+
+/// Whether `v` is worth reporting.
+pub fn Verdict.is_trouble(v: Verdict) -> bool { v is .Slow { .. } | .TimedOut | .OutOfMemory(_) | .Crashed(_) }
+
+/// Whether `v` is the same kind of trouble as `like`: a shrink step must not wander from one slow
+/// stage to another.
+pub fn Verdict.same_trouble(v: Verdict, like: Verdict) -> bool {
+    match like {
+        .Slow { stage: want, .. } => match v { .Slow { stage, .. } => stage == want, _ => false },
+        .TimedOut | .OutOfMemory(_) => v is .TimedOut | .OutOfMemory(_) | .Slow { .. },
+        .Crashed(_) => v is .Crashed(_),
+        _ => false,
+    }
+}
+
+/// The simplest recipe that still shows the trouble of `start`, one step at a time.
+priv fn shrink(b: Bench, start: Probe, bytes: [u64]) -> Probe needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let best = start.clone()
+    let like = start.verdict()
+    loop {
+        let next = best.recipe.simpler()
+        if next.is_empty() { return best }
+        let found: Option<Probe> = .None
+        for p in probe_all(b, next, bytes, 1)? {
+            if found is .None && p.verdict().same_trouble(like) { found = .Some(p.clone()) }
+        }
+        if found is .Some(p) { best = p.clone() } else { return best }
+    }
+}
+
+/// Which recipes to try next: every part alone first, then random ones, half of them changes to
+/// the costliest seen so far.
+pub struct Search {
+    pub rng: std.rand.Rng
+    pub first: Vec<Recipe>
+    /// How many of `first` were handed out.
+    pub started: u64 = 0
+    /// The costliest recipes that were not slow, with their cost.
+    pub pool: Vec<(u64, Recipe)> = []
+    pub known: Vec<Recipe> = []
+    pub seen: Set<str>
+}
+
+/// The recipes with one repeated part, which a search starts with and `--parts` checks.
+pub fn single_parts() -> Vec<Recipe> {
+    let out: Vec<Recipe> = []
+    for p in all_parts() {
+        out.push(Recipe.of(p, .Many))
+        if p.place() is .Holder { out.push(Recipe.of(p, .Deep)) }
+    }
+    out
+}
+
+pub fn Search.new(seed: u64) -> Search { Search { rng: std.rand.seeded(seed), first: single_parts(), seen: Set.new() } }
+
+priv const POOL: u64 = 24
+
+pub fn Search.next(mut s: Search, count: u64) -> Vec<Recipe> {
+    let out: Vec<Recipe> = []
+    // A small space can run dry, so give up after enough misses.
+    let misses: u64 = 0
+    while out.len() < count && misses < 1000 {
+        let r = if s.started < s.first.len() {
+            s.started += 1
+            s.first[s.started - 1].clone()
+        } else if s.pool.len() > 0 && s.rng.below(2) == 0 {
+            let at = s.rng.below(s.pool.len())
+            mutate(mut s.rng, s.pool[at].1.clone())
+        } else { random_recipe(mut s.rng) }
+        let is_known = s.known.any { k => r.repeats(k) }
+        if is_known || !s.seen.insert(std.text.show(r)) { misses += 1 } else { out.push(r) }
+    }
+    out
+}
+
+/// Remembers `p` as a recipe worth changing if it is among the costliest.
+pub fn Search.keep(mut s: Search, p: Probe) {
+    s.pool.push((p.us_per_kib(), p.recipe.clone()))
+    s.pool.sort_by { a, b => b.0.cmp(a.0) }
+    s.pool.truncate(POOL)
+}
+
+/// Writes the program of a finding at its largest finished size, and its recipe, under `out`.
+priv fn save(out: str, index: u64, b: Bench, p: Probe) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(out, "${b.op.word()}-$index")
+    let n = p.samples[std.num.max(p.last_done(), 1)].n
+    // An older finding of ours is replaced; anything else by that name is not ours to delete.
+    if std.sys.Fs.exists(dir)? {
+        if !std.sys.Fs.exists(std.path.join(dir, "recipe.json"))? { fail std.sys.io(.Exists, dir) }
+        std.sys.Fs.remove_tree(dir)?
+    }
+    write_package(dir, render(p.recipe, n, b.op is .Build))?
+    std.sys.write_text(std.path.join(dir, "recipe.json"), std.json.encode(p.recipe))?
+    dir
+}
+
+priv fn note_refusal(mut list: Vec<Refusal>, code: str, r: Recipe) {
+    if !list.any({ one => one.code == code }) { list.push(Refusal { code: code.clone(), shape: std.text.show(r) }) }
+}
+
+/// Searches until the time is up. `say` gets each finding as it is made.
+priv fn search(c: Cli, b: Bench) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let started = std.perf.now_ns()
+    let report = Report { op: b.op, floors: floors(b)? }
+    let s = Search.new(c.seed)
+    let sizes = [c.kib * 256, c.kib * 1024]
+    let alone = Bench { width: 1, ..b.clone() }
+    while (std.perf.now_ns() - started) / SECOND_NS < c.time {
+        let wave = s.next(b.width * 4)
+        if wave.is_empty() { break }
+        let probes = probe_all(b, wave, sizes, 1)?
+        report.tried += probes.len()
+        for p in probes {
+            let v = p.verdict()
+            if v is .Limit(code) { note_refusal(mut report.limits, code, p.recipe) }
+            if v is .Invalid(code) { note_refusal(mut report.invalid, code, p.recipe); continue }
+            let words = p.recipe.key()
+            if words.len() == 1 && p.last_done() > 0 {
+                report.costs.push(Cost { part: words[0].clone(), us_per_kib: p.us_per_kib() })
+            }
+            if !v.is_trouble() { s.keep(p); continue }
+            if s.known.any({ k => p.recipe.repeats(k) }) { continue }
+            // Runs side by side disturb each other, so ask once more alone before believing it.
+            if v is .Slow { .. } {
+                let again = probe_all(alone, [p.recipe.clone()], sizes, 2)?
+                if !again[0].verdict().same_trouble(v) { s.keep(again[0]); continue }
+            }
+            let least = shrink(b, p, sizes)?
+            s.known.push(least.recipe.clone())
+            let sure = curve(b, least.recipe, c.kib * 2048)?
+            let dir = save(c.out, report.findings.len() + 1, b, sure)?
+            let f = Finding { shape: std.text.show(least.recipe), verdict: sure.outcome(least.verdict()), points: points_of(sure), dir }
+            std.sys.Stdio.eprintln(f.text())
+            report.findings.push(f)
+        }
+        std.sys.Stdio.eprintln("${report.tried} programs, ${report.findings.len()} findings, ${(std.perf.now_ns() - started) / SECOND_NS} s")
+    }
+    report.costs.sort_by { x, y => y.us_per_kib.cmp(x.us_per_kib) }
+    report.findings.sort_by { x, y => y.cost().cmp(x.cost()) }
+    report
+}
+
+/// Checks each part on its own at a small size and names those the compiler refuses.
+priv fn check_parts(b: Bench) -> Report needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let report = Report { op: b.op }
+    let recipes = single_parts()
+    let tasks = [Task { recipe: r.clone(), n: 3 } for r in recipes]
+    let samples = time_all(b, tasks)?
+    for k in 0..samples.len() {
+        report.tried += 1
+        match samples[k].ending {
+            .Done => (),
+            .Refused(code) => report.invalid.push(Refusal { code: code.clone(), shape: std.text.show(recipes[k]) }),
+            .TimedOut => report.invalid.push(Refusal { code: "timeout", shape: std.text.show(recipes[k]) }),
+            .OutOfMemory(why) | .Crashed(why) => report.invalid.push(Refusal { code: why.clone(), shape: std.text.show(recipes[k]) }),
+        }
+    }
+    report
+}
+
+/// Times saved recipes again, alone and at the sizes a finding is timed at.
+priv fn replay(c: Cli, b: Bench) -> Report needs { std.sys.Fs, std.sys.Process } fails { Fault, std.sys.IoError } {
+    let report = Report { op: b.op }
+    for path in c.replay {
+        let r = try { std.json.decode<Recipe>(std.sys.Fs.read_text(path)?)? } catch {
+            std.json.Bad { .. } => fail Fault { message: "$path is not a recipe" },
+            std.Malformed { .. } => fail Fault { message: "$path is not a recipe" },
+            e => fail e,
+        }
+        let p = curve(b, r, c.kib * 2048)?
+        report.tried += 1
+        report.findings.push(Finding { shape: std.text.show(r), verdict: p.outcome(p.verdict()), points: points_of(p), dir: "" })
+    }
+    report
+}
+
+priv const COSTS_SHOWN: u64 = 8
+
+pub fn Report.text(r: Report) -> str {
+    let out: str = ""
+    for f in r.findings { out.push(f.text()); out.push("\n") }
+    for one in r.limits { out.push("limit ${one.code}: ${one.shape}\n") }
+    for one in r.invalid { out.push("not a valid program (${one.code}): ${one.shape}\n") }
+    for f in r.floors {
+        let from_empty = [x.ms for x in r.floors if x.op == .Check]
+        let odd = !(f.op is .Check | .Build) && from_empty.len() == 1 && f.ms > from_empty[0]
+        out.push("smallest program, ${f.op.word()}: ${f.ms} ms, mostly in `${f.stage}`${if odd { ", slower than a check from an empty store" } else { "" }}\n")
+    }
+    if r.costs.len() > 0 {
+        let top = [r.costs[k].clone() for k in 0..std.num.min(r.costs.len(), COSTS_SHOWN)]
+        out.push("costliest parts, us per KiB: ${std.text.join(["${one.part} ${one.us_per_kib}" for one in top], ", ")}\n")
+    }
+    out.push("${r.tried} programs, ${r.findings.len()} findings\n")
+    out
+}
+
+pub const ALL_OPS: [Op; 6] = [.Check, .Body, .Const, .Add, .Error, .Build]
+
+pub fn Op.word(op: Op) -> str {
+    match op { .Check => "check", .Body => "body", .Const => "const", .Add => "add", .Error => "error", .Build => "build" }
+}
+
+pub fn parse_op(text: str) -> Option<Op> {
+    for op in ALL_OPS { if op.word() == text { return .Some(op) } }
+    .None
+}
+
+/// Where programs are written while they are timed, inside `--out`. Emptied without asking, so the
+/// name is one nobody else would pick.
+priv const WORK_DIR: str = ".slow-fuzz-work"
+
+pub fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    let .Some(op) = parse_op(c.op) else { fail Fault { message: "--op must be check, body, const, add, error or build" } }
+    if c.jobs == 0 || c.kib < 8 || c.timeout == 0 || c.memory == 0 { fail Fault { message: "--jobs, --timeout and --memory must be at least 1, and --kib at least 8" } }
+    std.sys.Fs.make_dir_all(c.out)?
+    let out = std.sys.Fs.resolve(c.out)?
+    let work = std.path.join(out, WORK_DIR)
+    // A relative compiler path would be looked up in the generated package.
+    let blood = if c.blood.contains("/") { std.sys.Fs.resolve(c.blood)? } else { c.blood.clone() }
+    let b = Bench { blood, op, work: work.clone(), width: c.jobs, timeout_s: c.timeout, memory_gib: c.memory }
+    std.sys.Fs.remove_tree(work)?
+    let report = if c.parts { check_parts(b)? } else if c.replay.len() > 0 { replay(c, b)? } else { search(c, b)? }
+    std.sys.Fs.remove_tree(work)?
+    std.sys.Stdio.write_out(if c.json { "${std.json.encode(report)}\n" } else { report.text() })?
+    let is_slow = report.findings.any { f => f.verdict.is_trouble() }
+    if is_slow || report.invalid.len() > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let c = try { cli.parse_versioned<Cli>("slow-fuzz", VERSION, std.os.args())? } catch { u => return cli.report(u) }
+    try { run(c)? } catch {
+        Fault { message } => { std.sys.Stdio.eprintln("slow-fuzz: $message"); 2 },
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("slow-fuzz: $path: ${kind.message()}"); 2 },
+    }
+}

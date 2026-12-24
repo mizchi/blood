@@ -1,0 +1,314 @@
+/// Command line, the run itself, and its report.
+namespace blood_mutate
+
+/// The release triple: the one place this build's `X.Y.Z` is stated. `--version` derives from it.
+pub const VERSION_TRIPLE: str = "0.1.0"
+
+pub const ABOUT: str = "Mutation testing for Blood: change the code one spot at a time and name the changes no test notices.\nExit status: 0 when every mutant was noticed, 1 when some were not, 2 when the run could not start."
+
+/// Where the copy of the workspace and its store live, inside the directory Blood already ignores.
+priv const WORK_DIR: str = ".blood/mutate"
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// Seconds one whole `blood test` may take. The first run also fills the copy's store, so it gets
+/// far longer than those that follow.
+priv const BASELINE_BUDGET_S: u64 = 3600
+priv const MUTANT_BUDGET_S: u64 = 300
+
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(value_name: "REF", help: "Mutate only lines changed since this git revision, untracked files included")
+    pub since: Option<str>
+    @cli.Command(long: "test", value_name: "TARGET", help: "Run only these `blood test` targets instead of every test that reaches the mutated file (repeatable)")
+    pub tests: Vec<str>
+    @cli.Command(value_name: "SEC", default: "10", help: "Time limit of each test; running past it counts as noticed")
+    pub timeout: u64
+    @cli.Command(value_name: "N", help: "Try at most N mutants, spread evenly over the code")
+    pub limit: Option<u64>
+    @cli.Command(help: "List the mutants without running anything")
+    pub list: bool
+    @cli.Command(help: "Write one JSON report to stdout")
+    pub json: bool
+    @cli.Command(value_name: "BIN", default: "blood", help: "The blood compiler to run")
+    pub blood: str
+    @cli.Command(positional: true, value_name: "PATH", help: "Files or directories to mutate (default: the whole workspace)")
+    pub paths: Vec<str>
+}
+
+/// Why a run could not start or finish, in words for the user.
+pub struct Fault { pub message: str }
+
+/// One mutant and its verdict, as reported.
+@derive(std.Json)
+pub struct Row {
+    pub file: str
+    pub line: u64
+    pub column: u64
+    pub op: Op
+    pub original: str
+    pub replacement: str
+    pub outcome: Outcome
+    pub tests: Vec<str>
+    pub detail: str
+}
+
+/// The whole run. `noticed` counts `Killed` and `TimedOut`; `missed` counts `Survived` and
+/// `Unreached`; what the compiler refused is in neither.
+@derive(std.Json)
+pub struct Report {
+    pub schema_version: u64 = 1
+    pub noticed: u64 = 0
+    pub missed: u64 = 0
+    pub rejected: u64 = 0
+    pub mutants: Vec<Row> = []
+}
+
+/// One file's text and the mutants to try in it.
+priv struct Job { priv file: str, priv text: str, priv mutants: Vec<Mutant> }
+
+pub fn Report.add(mut r: Report, m: Mutant, move v: Verdict) {
+    match v.outcome {
+        .Killed | .TimedOut => { r.noticed += 1 },
+        .Survived | .Unreached => { r.missed += 1 },
+        .Rejected => { r.rejected += 1 },
+    }
+    let Verdict { outcome, tests, detail } = move v
+    r.mutants.push(Row {
+        file: m.file.clone(), line: m.line, column: m.column, op: m.op
+        original: m.original.clone(), replacement: m.replacement.clone(), outcome, tests, detail
+    })
+}
+
+/// The closing line: "9 of 12 mutants noticed (75%), 3 missed; 1 did not compile".
+pub fn Report.summary(r: Report) -> str {
+    let tried = r.noticed + r.missed
+    let refused = if r.rejected == 0 { "" } else { "; ${r.rejected} did not compile" }
+    if tried == 0 { return "no mutants to test$refused" }
+    "${r.noticed} of $tried mutants noticed (${r.noticed * 100 / tried}%), ${r.missed} missed$refused"
+}
+
+/// The line of `text` that holds byte `at`, without its indentation.
+priv fn line_at(text: str, at: u64) -> str {
+    let start: u64 = at
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    let end = std.text.find_from(text, "\n", at) catch { NotFound => text.len() }
+    text[start..end].trim()
+}
+
+/// The most test names a missed mutant prints; the JSON report has them all.
+priv const NAMES_SHOWN: u64 = 3
+
+/// What to print for a mutant no test noticed.
+pub fn missed_text(m: Mutant, v: Verdict, text: str) -> str {
+    let shown = std.text.join([v.tests[i].clone() for i in 0..std.num.min(v.tests.len(), NAMES_SHOWN)], ", ")
+    let more = if v.tests.len() > NAMES_SHOWN { " and ${v.tests.len() - NAMES_SHOWN} more" } else { "" }
+    let who = if v.outcome is .Unreached { "no test reaches this code" } else { "still passing: $shown$more" }
+    let after = m.apply(text)
+    "${m.file}:${m.line}:${m.column}: ${m.describe()}\n  - ${line_at(text, m.at)}\n  + ${line_at(after, m.at)}\n  $who\n"
+}
+
+priv fn io_fault(path: str, kind: std.sys.IoKind) -> Fault { Fault { message: "$path: ${kind.message()}" } }
+
+/// Runs `cmd` for its standard output; a nonzero exit is a fault that quotes its standard error.
+priv fn output_of(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Fault } {
+    try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { kind, path } => fail io_fault(path, kind),
+        std.sys.Nonzero { output, .. } => fail Fault { message: "${cmd.program}: ${output.stderr.trim()}" },
+    }
+}
+
+/// The files and lines that differ from the git revision `since`, as seen from `root`.
+priv fn changes(root: str, since: str) -> Vec<ChangedFile> needs { std.sys.Process } fails { Fault } {
+    let diff = std.sys.command("git")
+    for a in ["-c", "core.quotepath=off", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--relative", "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options"] {
+        std.sys.arg(mut diff, a)
+    }
+    std.sys.arg(mut diff, since)
+    std.sys.arg(mut diff, "--")
+    std.sys.in_dir(mut diff, root)
+    let out = changed_files(output_of(diff)?)
+    let fresh = std.sys.command("git")
+    for a in ["-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard"] { std.sys.arg(mut fresh, a) }
+    std.sys.in_dir(mut fresh, root)
+    for file in output_of(fresh)?.lines() {
+        out.push(ChangedFile { file: file.clone(), ranges: [(1, std.u64.MAX)] })
+    }
+    out
+}
+
+/// `path`, as typed in the current directory, relative to `root`.
+priv fn within(root: str, path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let full = try { std.sys.Fs.resolve(path)? } catch { e => fail io_fault(e.path, e.kind) }
+    if full == root { return "" }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if !full.starts_with(prefix) { fail Fault { message: "$path is outside the workspace $root" } }
+    full[prefix.len()..full.len()].clone()
+}
+
+/// The mutants the command line asks for, grouped by file.
+priv fn plan(root: str, c: Cli) -> Vec<Job> needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    let files: Vec<str> = []
+    try {
+        if c.paths.len() == 0 { files = subjects(root, "")? }
+        for p in c.paths {
+            for f in subjects(root, within(root, p)?)? { if !files.contains(f) { files.push(f.clone()) } }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail io_fault(path, kind),
+        f => fail f,
+    }
+    let changed: Option<Vec<ChangedFile>> = match c.since { .Some(rev) => .Some(changes(root, rev)?), .None => .None }
+    let all: Vec<Mutant> = []
+    let texts: Map<str, str> = Map.new()
+    for file in files {
+        let lines: Option<ChangedFile> = .None
+        if changed is .Some(cs) {
+            for one in cs { if one.file == file { lines = .Some(one.clone()) } }
+            if lines is .None { continue }
+        }
+        let text = try { std.sys.Fs.read_text(std.path.join(root, file))? } catch {
+            std.sys.IoError { kind, path } => fail io_fault(path, kind),
+            std.Malformed { .. } => fail Fault { message: "$file is not UTF-8" },
+        }
+        for m in mutants(file, text) {
+            if lines is .Some(only) && !only.has_line(m.line) { continue }
+            all.push(m.clone())
+        }
+        texts.insert(file.clone(), text)
+    }
+    let picked = match c.limit { .Some(n) => sample(move all, n), .None => all }
+    let jobs: Vec<Job> = []
+    for m in move picked {
+        if jobs.len() == 0 || jobs[jobs.len() - 1].file != m.file {
+            jobs.push(Job { file: m.file.clone(), text: texts.lookup(m.file) ?? "", mutants: [] })
+        }
+        let last = jobs.len() - 1
+        jobs[last].mutants.push(m)
+    }
+    jobs
+}
+
+/// Which tests to ask. `blood test FILE` picks the tests beside the file and its direct callers;
+/// `--all-reaching` picks every test that can see it.
+@derive(Copy)
+priv enum Reach { Near, All }
+
+/// Runs the selected tests in the copy. `None` when the whole run outlived `budget_s` seconds,
+/// which only a change the compiler itself cannot finish with can cause.
+priv fn run_tests(c: Cli, work: str, file: str, reach: Reach, budget_s: u64) -> Option<TestReport> needs { std.sys.Process } fails { Fault } {
+    let cmd = std.sys.command(c.blood)
+    for a in ["--db", "$work/db", "test", "--json", "--fail-fast", "--timeout", "${c.timeout}"] { std.sys.arg(mut cmd, a) }
+    if reach is .All { std.sys.arg(mut cmd, "--all-reaching") }
+    if c.tests.len() == 0 { std.sys.arg(mut cmd, file) }
+    for t in c.tests { std.sys.arg(mut cmd, t) }
+    std.sys.in_dir(mut cmd, "$work/ws")
+    std.sys.timeout(mut cmd, budget_s * SECOND_NS)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        e => {
+            if e.kind is .TimedOut { return .None }
+            fail io_fault(e.path, e.kind)
+        },
+    }
+    try { .Some(TestReport.parse(out.stdout)?) } catch {
+        std.json.Bad { .. } => fail Fault { message: "`${c.blood} test --json` gave no report: ${out.stderr.trim()}${out.stdout.trim()}" },
+    }
+}
+
+/// The verdict on the mutant now in the copy. The nearest tests go first, because they notice most
+/// changes at a fraction of the cost; only a mutant they miss is put to every test that reaches it,
+/// so "no test noticed" is never said on the word of a few.
+priv fn try_mutant(c: Cli, work: str, file: str, base: Baseline) -> Verdict needs { std.sys.Process } fails { Fault } {
+    let budget = MUTANT_BUDGET_S + c.timeout
+    if c.tests.len() == 0 {
+        let .Some(near) = run_tests(c, work, file, .Near, budget)? else { return Verdict { outcome: .TimedOut } }
+        let first = near.judge(base)
+        if !(first.outcome is .Survived | .Unreached) { return first }
+    }
+    match run_tests(c, work, file, .All, budget)? {
+        .Some(all) => all.judge(base),
+        .None => Verdict { outcome: .TimedOut },
+    }
+}
+
+/// Tries every mutant of `jobs` in the copy under `work`, printing each missed one as it is found.
+priv fn run_jobs(c: Cli, work: str, jobs: [Job]) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    let report = Report {}
+    for job in jobs {
+        let .Some(first) = run_tests(c, work, job.file, .All, BASELINE_BUDGET_S)? else { fail Fault { message: "${job.file}: the unchanged tests did not finish within an hour" } }
+        let base = match first.baseline() {
+            .Ok(b) => b,
+            .Err(why) => fail Fault { message: "the tests must pass before mutating ${job.file}: $why" },
+        }
+        std.sys.Stdio.eprintln("${job.file}: ${job.mutants.len()} mutants, ${base.test_count()} tests")
+        let path = std.path.join("$work/ws", job.file)
+        for m in job.mutants {
+            let verdict = if base.test_count() == 0 { Verdict { outcome: .Unreached } } else {
+                std.sys.Fs.write_atomic(path, m.apply(job.text))?
+                try_mutant(c, work, job.file, base)?
+            }
+            if !c.json && verdict.outcome is .Survived | .Unreached {
+                std.sys.Stdio.write_out(missed_text(m, verdict, job.text))?
+            }
+            report.add(m, move verdict)
+        }
+        std.sys.Fs.write_atomic(path, job.text)?
+    }
+    report
+}
+
+/// Empties the copy's store when another compiler filled it. Blood can read such a store, but then
+/// spends tens of seconds on every edit instead of a fraction of one.
+priv fn keep_store_for(work: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mark = std.path.join(work, "compiler")
+    let same = try { std.sys.Fs.exists(mark)? && std.sys.Fs.read_text(mark)? == version } catch {
+        std.Malformed { .. } => false,
+        e => fail e,
+    }
+    if same { return }
+    std.sys.Fs.remove_tree(std.path.join(work, "db"))?
+    std.sys.write_text(mark, version)?
+}
+
+/// The whole run for a parsed command line, started in the directory `here`: its exit status.
+pub fn run(here: str, c: Cli) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    if c.timeout == 0 { fail Fault { message: "--timeout must be at least 1" } }
+    if c.limit is .Some(0) { fail Fault { message: "--limit must be at least 1" } }
+    let .Some(root) = find_root(here)? else { fail Fault { message: "no workspace.blood or package.blood at or above $here" } }
+    let jobs = plan(root, c)?
+    if c.list {
+        for job in jobs { for m in job.mutants { std.sys.Stdio.write_out("${m.file}:${m.line}:${m.column}: ${m.describe()}\n")? } }
+        return 0
+    }
+    let ask = std.sys.command(c.blood)
+    std.sys.arg(mut ask, "--version")
+    let version = output_of(ask)?
+    let work = std.path.join(root, WORK_DIR)
+    std.sys.Fs.make_dir_all(work)?
+    // One run at a time per workspace: two would write mutants over each other.
+    let report = try {
+        std.sys.Fs.with_lock("$work/lock", .ExclusiveNonBlocking) {
+            keep_store_for(work, version)?
+            sync_tree(root, "$work/ws")?
+            run_jobs(c, work, jobs)?
+        }?
+    } catch {
+        // Only the lock can answer this; the system names no path with it.
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => fail Fault { message: "another blood-mutate is running in $root" },
+        e => fail e,
+    }
+    if c.json {
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    } else {
+        std.sys.Stdio.write_out("${report.summary()}\n")?
+    }
+    if report.missed > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let c = try { cli.parse_versioned<Cli>("blood-mutate", VERSION_TRIPLE, std.os.args())? } catch { u => return cli.report(u) }
+    try { run(std.sys.Fs.resolve(".")?, c)? } catch {
+        Fault { message } => { std.sys.Stdio.eprintln("blood-mutate: $message"); 2 },
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("blood-mutate: ${io_fault(path, kind).message}"); 2 },
+    }
+}

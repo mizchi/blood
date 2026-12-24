@@ -20,6 +20,7 @@ Build any app from the repository root with `blood build <entry> -o <name>` (see
 | [`bhash`](bhash/) | Streaming BLAKE3 and SHA-256 checksum printer and verifier |
 | [`bjq`](bjq/) | `jq`-style JSON filter processor |
 | [`blood-loc`](blood-loc/) | Code line counter with language breakdown and JSON output |
+| [`blood-mutate`](blood-mutate/) | Mutation tester: names the code changes no test notices |
 | [`blood-sd`](blood-sd/) | Find-and-replace CLI over stdin or files (atomic in-place rename) |
 | [`blood-tools`](blood-tools/) | Adoption switcher for the Blood CLI suite |
 | [`bmd`](bmd/) | Markdown renderer for terminal ANSI or semantic HTML5 |

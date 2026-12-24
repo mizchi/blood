@@ -1,0 +1,299 @@
+/// The whole run against an in-memory workspace and a scripted compiler.
+namespace blood_mutate
+
+/// Stands in for `blood` and `git`. `blood` reads the copy it is pointed at: a file that holds
+/// `BROKEN` fails its test, `REFUSED` does not compile, `HANGS` outlives the run, and any other
+/// change passes. Everything else is as `std.sys.Process.Test`.
+priv layer ScriptedProcess: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let said = if cmd.program == "git" { git_says(cmd) } else { blood_says(cmd)? }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: said, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+priv fn git_says(cmd: std.sys.Command) -> str {
+    if cmd.cwd != "/w" { return "" }
+    if cmd.args.contains("ls-files") { return "new.blood\n" }
+    "--- a/m.blood\n+++ b/m.blood\n@@ -2 +2 @@\n-x\n+y\n"
+}
+
+priv fn blood_says(cmd: std.sys.Command) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cmd.args.contains("--version") { return "blood 2\n" }
+    let file = cmd.args[cmd.args.len() - 1].clone()
+    let text = std.sys.Fs.read_text(std.path.join(cmd.cwd, file)) catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, file),
+        e => fail e,
+    }
+    if text.contains("ALONE") { return "{\"choices\":[],\"refusals\":[{\"why\":\"no matching tests\"}]}" }
+    // Only a distant test notices this one, and no test stands near.
+    if text.contains("far - b") && !cmd.args.contains("--all-reaching") { return "{\"choices\":[],\"refusals\":[{\"why\":\"no matching tests\"}]}" }
+    // Only a near test notices this one.
+    if text.contains("near - b") && !cmd.args.contains("--all-reaching") { return "{\"choices\":[{\"name\":\"m.n\",\"observation\":{\"stop\":\"Failed\"}}]}" }
+    // `a - b`, `c > d` and so on: the mutants of `SOURCE` below, by the change each one makes.
+    if text.contains("a >= b") { return "{\"choices\":[],\"refusals\":[{\"why\":\"[check] rejected\"}]}" }
+    if text.contains("c || d") { fail std.sys.io(.TimedOut, "blood") }
+    let stop = if text.contains("e - f") || text.contains("far - b") || text.contains("RED") { "Failed" } else { "Complete" }
+    let cone = if text.contains("g / h") { "changed" } else { "same" }
+    "{\"choices\":[{\"name\":\"m.t\",\"cone\":\"$cone\",\"observation\":{\"stop\":\"$stop\"}}],\"refusals\":[]}"
+}
+
+/// Five mutants: refused, too slow, killed, survived, and unreached.
+priv const SOURCE: str = "let p = a > b\nlet q = c && d\nlet r = e + f\nlet s = g * h\nlet t = i == j\n"
+
+priv fn options(words: [str]) -> Cli fails { cli.Usage } { cli.parse<Cli>(words.to_vec())? }
+
+/// A workspace at `/w` with `m.blood`, its tests, and directories that must not be copied.
+priv fn workspace(source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w/.git")?
+    std.sys.Fs.make_dir_all("/w/sub")?
+    std.sys.write_text("/w/package.blood", "Package { name: \"m\" }\n")?
+    std.sys.write_text("/w/m.blood", source)?
+    std.sys.write_text("/w/m_tests.blood", "test \"t\" { assert a + b }\n")?
+    std.sys.write_text("/w/sub/data.txt", "kept")?
+    std.sys.write_text("/w/.git/HEAD", "ref")?
+}
+
+test "a run judges every mutant and leaves the workspace as it was" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace(SOURCE)?
+        let jobs = plan("/w", options([])?)?
+        assert jobs.len() == 1 && jobs[0].mutants.len() == 5
+        sync_tree("/w", "/w/.blood/mutate/ws")?
+        let report = run_jobs(options([])?, "/w/.blood/mutate", jobs)?
+        assert [r.outcome for r in report.mutants] == [Outcome.Rejected, Outcome.TimedOut, Outcome.Killed, Outcome.Survived, Outcome.Unreached]
+        assert report.noticed == 2 && report.missed == 2 && report.rejected == 1
+        assert report.summary() == "2 of 4 mutants noticed (50%), 2 missed; 1 did not compile"
+        assert std.sys.Fs.read_text("/w/m.blood")? == SOURCE
+        assert std.sys.Fs.read_text("/w/.blood/mutate/ws/m.blood")? == SOURCE
+        let said = std.sys.Stdio.Capture.stdout_text()?
+        assert said == "m.blood:4:11: replace `*` with `/`\n  - let s = g * h\n  + let s = g / h\n  still passing: m.t\nm.blood:5:11: replace `==` with `!=`\n  - let t = i == j\n  + let t = i != j\n  no test reaches this code\n"
+    }
+}
+
+test "a run exits 1 for a missed mutant and 0 when all are noticed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace(SOURCE)?
+        assert run("/w/sub", options([])?)? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("\n2 of 4 mutants noticed (50%), 2 missed; 1 did not compile\n")
+        assert std.sys.Fs.read_text("/w/.blood/mutate/ws/m.blood")? == SOURCE
+        std.sys.write_text("/w/m.blood", "let r = e + f\n")?
+        assert run("/w", options([])?)? == 0
+    }
+}
+
+test "a store another compiler filled is emptied, this one's is kept" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace("let r = e + f\n")?
+        std.sys.Fs.make_dir_all("/w/.blood/mutate/db")?
+        std.sys.write_text("/w/.blood/mutate/db/row", "")?
+        std.sys.write_text("/w/.blood/mutate/compiler", "blood 1\n")?
+        assert run("/w", options([])?)? == 0
+        assert !std.sys.Fs.exists("/w/.blood/mutate/db/row")?
+        std.sys.Fs.make_dir_all("/w/.blood/mutate/db")?
+        std.sys.write_text("/w/.blood/mutate/db/row", "")?
+        assert run("/w", options([])?)? == 0
+        assert std.sys.Fs.exists("/w/.blood/mutate/db/row")?
+    }
+}
+
+test "json is the only thing on stdout" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace("let r = e + f\nlet s = g * h\n")?
+        assert run("/w", options(["--json"])?)? == 1
+        let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.schema_version == 1 && report.noticed == 1 && report.missed == 1 && report.mutants.len() == 2
+        assert report.mutants[1].file == "m.blood" && report.mutants[1].line == 2 && report.mutants[1].tests == ["m.t"]
+    }
+}
+
+test "a list runs and copies nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace("let r = e + f\n")?
+        assert run("/w", options(["--list"])?)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "m.blood:1:11: replace `+` with `-`\n"
+        assert !std.sys.Fs.exists("/w/.blood")?
+    }
+}
+
+test "a second run in the same workspace is turned away" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace(SOURCE)?
+        std.sys.Fs.make_dir_all("/w/.blood/mutate")?
+        let why = std.sys.Fs.with_lock("/w/.blood/mutate/lock", .Exclusive) { refusal("/w", [])? }?
+        assert why == "another blood-mutate is running in /w"
+        assert !std.sys.Fs.exists("/w/.blood/mutate/ws")?
+    }
+}
+
+/// The message a run in `/w` or `here` stops with, `""` when it does not stop.
+priv fn refusal(here: str, words: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage } {
+    let c = options(words)?
+    try { let _ = run(here, c)?; "" } catch { Fault { message } => message, std.sys.IoError { path, .. } => path }
+}
+
+test "a run that cannot start says why" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace(SOURCE)?
+        std.sys.Fs.make_dir_all("/other")?
+        assert refusal("/w", ["--limit", "0"])? == "--limit must be at least 1"
+        assert refusal("/w", ["--timeout", "0"])? == "--timeout must be at least 1"
+        assert refusal("/other", [])? == "no workspace.blood or package.blood at or above /other"
+        assert refusal("/w", ["/other"])? == "/other is outside the workspace /w"
+        assert refusal("/w", ["/w/none.blood"])? == "/w/none.blood: No such file or directory"
+        assert refusal("/w", ["--limit", "1", "/w/m.blood", "/w"])? == ""
+    }
+}
+
+test "a mutant the near tests miss is put to every reaching test" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace("let a = far + b\n")?
+        sync_tree("/w", "/w/.blood/mutate/ws")?
+        let c = options([])?
+        let report = run_jobs(c, "/w/.blood/mutate", plan("/w", c)?)?
+        assert report.noticed == 1 && report.mutants[0].outcome is .Killed
+    }
+}
+
+test "named tests are asked alone, without the near ones first" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace("let a = near + b\n")?
+        sync_tree("/w", "/w/.blood/mutate/ws")?
+        let usual = options([])?
+        assert run_jobs(usual, "/w/.blood/mutate", plan("/w", usual)?)?.mutants[0].tests == ["m.n"]
+        let named = options(["--test", "m.blood"])?
+        assert run_jobs(named, "/w/.blood/mutate", plan("/w", named)?)?.mutants[0].outcome is .Unreached
+    }
+}
+
+test "a missed mutant names three tests and counts the rest" {
+    let m = mutants("a.blood", "a + b")[0].clone()
+    let three = Verdict { outcome: .Survived, tests: ["m.a", "m.b", "m.c"] }
+    let five = Verdict { outcome: .Survived, tests: ["m.a", "m.b", "m.c", "m.d", "m.e"] }
+    assert missed_text(m, three, "a + b").ends_with("  still passing: m.a, m.b, m.c\n")
+    assert missed_text(m, five, "a + b").ends_with("  still passing: m.a, m.b, m.c and 2 more\n")
+}
+
+test "a run stops when the unchanged tests fail" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace("let red = \"RED\"\nlet a = b + c\n")?
+        sync_tree("/w", "/w/.blood/mutate/ws")?
+        let c = options([])?
+        let why = try { run_jobs(c, "/w/.blood/mutate", plan("/w", c)?)?; "" } catch { Fault { message } => message, std.sys.IoError { .. } => "io" }
+        assert why == "the tests must pass before mutating m.blood: m.t: Failed"
+    }
+}
+
+test "code no test selects is unreached without running each mutant" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptedProcess } {
+        workspace("// ALONE\nlet a = b + c\n")?
+        sync_tree("/w", "/w/.blood/mutate/ws")?
+        let c = options(["--json"])?
+        let report = run_jobs(c, "/w/.blood/mutate", plan("/w", c)?)?
+        assert report.missed == 1 && report.mutants[0].outcome is .Unreached
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "since keeps the changed lines and whole new files" {
+    provide { std.sys.MemFs, ScriptedProcess } {
+        workspace(SOURCE)?
+        std.sys.write_text("/w/new.blood", "let z = y + x\nlet w = v - u\n")?
+        std.sys.write_text("/w/old.blood", "let z = y + x\n")?
+        let jobs = plan("/w", options(["--since", "HEAD"])?)?
+        assert [j.file.clone() for j in jobs] == ["m.blood", "new.blood"]
+        assert [m.line for m in jobs[0].mutants] == [2]
+        assert jobs[1].mutants.len() == 2
+    }
+}
+
+test "a limit samples across files" {
+    provide { std.sys.MemFs, ScriptedProcess } {
+        workspace(SOURCE)?
+        std.sys.write_text("/w/n.blood", SOURCE)?
+        let jobs = plan("/w", options(["--limit", "2"])?)?
+        assert [j.file.clone() for j in jobs] == ["m.blood", "n.blood"]
+        assert jobs[0].mutants.len() == 1 && jobs[1].mutants.len() == 1
+    }
+}
+
+test "the copy follows the workspace and skips stores and version control" {
+    provide { std.sys.MemFs } {
+        workspace(SOURCE)?
+        sync_tree("/w", "/w/.blood/mutate/ws")?
+        assert std.sys.Fs.read_text("/w/.blood/mutate/ws/sub/data.txt")? == "kept"
+        assert !std.sys.Fs.exists("/w/.blood/mutate/ws/.git")?
+        assert !std.sys.Fs.exists("/w/.blood/mutate/ws/.blood")?
+        // A mutant left behind by a killed run, a deleted file, and a file that became a directory.
+        std.sys.write_text("/w/.blood/mutate/ws/m.blood", SOURCE.replace("a > b", "a < b"))?
+        std.sys.Fs.remove("/w/sub/data.txt")?
+        std.sys.Fs.make_dir_all("/w/sub/data.txt/deep")?
+        std.sys.Fs.remove("/w/m_tests.blood")?
+        sync_tree("/w", "/w/.blood/mutate/ws")?
+        assert std.sys.Fs.read_text("/w/.blood/mutate/ws/m.blood")? == SOURCE
+        assert std.sys.Fs.exists("/w/.blood/mutate/ws/sub/data.txt/deep")?
+        assert !std.sys.Fs.exists("/w/.blood/mutate/ws/m_tests.blood")?
+    }
+}
+
+test "links are copied as links and follow a new target" {
+    provide { std.sys.MemFs } {
+        workspace(SOURCE)?
+        std.sys.Fs.symlink("m.blood", "/w/link")?
+        sync_tree("/w", "/c")?
+        assert std.sys.Fs.read_link("/c/link")? == "m.blood"
+        std.sys.Fs.remove("/w/link")?
+        std.sys.Fs.symlink("sub", "/w/link")?
+        sync_tree("/w", "/c")?
+        assert std.sys.Fs.read_link("/c/link")? == "sub"
+        sync_tree("/w", "/c")?
+        assert std.sys.Fs.read_link("/c/link")? == "sub"
+    }
+}
+
+test "a tree deeper than the limit is refused, one at the limit is not" {
+    provide { std.sys.MemFs } {
+        // `/d` is depth 0, so this ends at depth `MAX_DEPTH - 1`.
+        let deep = "/d"
+        for _ in 1..MAX_DEPTH { deep.push("/x") }
+        std.sys.Fs.make_dir_all(deep)?
+        std.sys.write_text("$deep/a.blood", "")?
+        sync_tree("/d", "/e")?
+        assert subjects("/d", "")?.len() == 1
+        std.sys.Fs.make_dir_all("$deep/x")?
+        assert (try { sync_tree("/d", "/e")? }) is .Err(_)
+        assert (try { subjects("/d", "")? }) is .Err(_)
+    }
+}
+
+test "the root is the workspace above, else the package" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/pkg/a/src")?
+        std.sys.Fs.make_dir_all("/none")?
+        std.sys.write_text("/r/pkg/a/package.blood", "")?
+        assert find_root("/r/pkg/a/src")? == .Some("/r/pkg/a")
+        std.sys.write_text("/r/workspace.blood", "")?
+        assert find_root("/r/pkg/a/src")? == .Some("/r")
+        assert find_root("/none")? is .None
+    }
+}
+
+test "subjects are the sources under a path" {
+    provide { std.sys.MemFs } {
+        workspace(SOURCE)?
+        std.sys.write_text("/w/sub/b.blood", "")?
+        std.sys.write_text("/w/.git/c.blood", "")?
+        assert subjects("/w", "")? == ["m.blood", "sub/b.blood"]
+        assert subjects("/w", "sub")? == ["sub/b.blood"]
+        assert subjects("/w", "m_tests.blood")? == ["m_tests.blood"]
+    }
+}
+
+test "a summary with nothing tried does not divide by zero" {
+    assert (Report {}).summary() == "no mutants to test"
+    assert (Report { noticed: 3 }).summary() == "3 of 3 mutants noticed (100%), 0 missed"
+}

@@ -1,0 +1,91 @@
+/// The private copy of the workspace that mutants are written to. The original is only ever read.
+namespace blood_mutate
+
+/// Directories that hold no sources: version control, Blood's own stores and installed modules.
+priv const SKIPPED: [str; 4] = [".git", ".blood", ".blood-db", "node_modules"]
+
+priv const MAX_DEPTH: u64 = 128
+
+/// The nearest directory at or above `from` that holds `workspace.blood`, else the nearest one that
+/// holds `package.blood`.
+pub fn find_root(from: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for marker in ["workspace.blood", "package.blood"] {
+        let dir = from.clone()
+        loop {
+            if std.sys.Fs.exists(std.path.join(dir, marker))? { return .Some(dir) }
+            let up = std.path.parent(dir) catch { NotFound => break }
+            if up == dir { break }
+            dir = up
+        }
+    }
+    .None
+}
+
+/// Makes `to` hold what `from` holds: copies what differs, removes what is gone, and leaves the rest
+/// alone so the compiler's store stays warm between runs. Links are copied as links.
+pub fn sync_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    sync_dir(from, to, 0)?
+}
+
+priv fn sync_dir(from: str, to: str, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth == MAX_DEPTH { fail std.sys.io(.Invalid, from) }
+    std.sys.Fs.make_dir_all(to)?
+    let here: Map<str, std.sys.FileKind> = Map.new()
+    for e in std.sys.Fs.list(from)? {
+        if !listed(SKIPPED, e.name) { here.insert(e.name.clone(), e.kind) }
+    }
+    for e in std.sys.Fs.list(to)? {
+        if here.lookup(e.name) is .Some(kind) && kind == e.kind { continue }
+        std.sys.Fs.remove_tree(std.path.join(to, e.name))?
+    }
+    for name in here.keys_view() {
+        let src = std.path.join(from, name)
+        let dst = std.path.join(to, name)
+        match here.lookup(name) {
+            .Some(.Dir) => sync_dir(src, dst, depth + 1)?,
+            .Some(.File) => sync_file(src, dst)?,
+            .Some(.Symlink) => sync_link(src, dst)?,
+            // A socket or a device is not part of a workspace.
+            _ => (),
+        }
+    }
+}
+
+priv fn sync_file(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dst)? && std.sys.Fs.stat(src)?.len == std.sys.Fs.stat(dst)?.len {
+        if std.sys.Fs.read(src)? == std.sys.Fs.read(dst)? { return }
+    }
+    let _ = std.sys.Fs.copy_file(src, dst)?
+}
+
+priv fn sync_link(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.sys.Fs.read_link(src)?
+    if std.sys.Fs.exists(dst)? {
+        if std.sys.Fs.read_link(dst)? == target { return }
+        std.sys.Fs.remove(dst)?
+    }
+    std.sys.Fs.symlink(target, dst)?
+}
+
+/// The source files under `path` (itself relative to `root`, `""` for all of it), relative to
+/// `root` and sorted. A file named outright is taken as it is.
+pub fn subjects(root: str, path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let full = if path.is_empty() { root.clone() } else { std.path.join(root, path) }
+    if std.sys.Fs.stat(full)?.kind is .Dir { collect(root, path, 0, mut out)? } else { out.push(path.clone()) }
+    out.sort()
+    out
+}
+
+priv fn collect(root: str, dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = if dir.is_empty() { root.clone() } else { std.path.join(root, dir) }
+    if depth == MAX_DEPTH { fail std.sys.io(.Invalid, full) }
+    for e in std.sys.Fs.list(full)? {
+        let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+        match e.kind {
+            .Dir => if !listed(SKIPPED, e.name) { collect(root, path, depth + 1, mut out)? },
+            .File => if is_subject(path) { out.push(path) },
+            _ => (),
+        }
+    }
+}

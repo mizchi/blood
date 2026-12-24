@@ -61,6 +61,16 @@ next cause. Several findings can still share one cause: compare their stages.
 Runs use one worker (`BLOOD_JOBS=1`) so that time is work done. The same `--seed` starts the same
 search, but what follows depends on timings, so keep `recipe.json` rather than the seed.
 
+## What it has found
+
+Drafts of issues for `anomalyco/blood`, none sent yet. Each has a script that reproduces it and says
+which compiler versions it was run on.
+
+- [`blood check` takes 0.5 to 0.7 s after adding a function or changing a constant, about 10 ms after a body edit](issues/edit-fallback.md)
+- [`blood check` time grows about cubically with the closures in one function](issues/closures-in-one-function.md)
+- [`blood check` overflows its stack on a function with many consecutive `for` loops](issues/loops-stack-overflow.md)
+- [`blood check` time grows with the square of the length of a chain of constants](issues/constant-chain.md)
+
 ## Adding a part
 
 Add it to `Part`, `all_parts` and `place` in `src/recipe.blood` and give it text in `src/render.blood`.

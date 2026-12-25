@@ -71,6 +71,7 @@ which compiler versions it was run on.
   (fixed on this fork)
 - [`blood check` overflows its stack on a function with many consecutive `for` loops](issues/loops-stack-overflow.md)
 - [`blood check` time grows with the square of the length of a chain of constants](issues/constant-chain.md)
+- [a large function is refused with `inconsistent access input` and no source location](issues/answer-size-limit.md)
 
 ## Adding a part
 

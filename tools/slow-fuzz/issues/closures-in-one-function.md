@@ -1,7 +1,6 @@
 # [compiler] `blood check` time grows about cubically with the closures in one function
 
-> Draft of an issue for `anomalyco/blood`. Not sent. This fork has the fix for the slowdown, not for the
-> error under "Also seen".
+> Draft of an issue for `anomalyco/blood`. Not sent. Fixed on this fork.
 
 **Version**
 - `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` (release)
@@ -50,20 +49,10 @@ This copies the enclosing function's whole `Cfg` each time. With 200 closures, c
 
 Passing `g` or `owner` straight to `build_callee_oracle_rec` in the two branches, with no `let`, gives the middle column. With it, the 1,190 tests that `blood test compiler/own/` picks pass. I ran no other tests.
 
-**Also seen**
-From about 1,165 closures in one function, the same program is refused with no source location, on both compilers:
-
-```text
-error: inconsistent access input for 7:2
-```
-
-The function's stored answer outgrows the 16 MiB that `blood_core.unpacked` (`pkg/core/identity.blood`)
-reads. With `decode_answer` (`compiler/query/schema.blood`) allowed 512 MiB, 1,500 closures pass. The
-answer seems to grow with the square of the closures: reading it took 14 times the instructions for 400
-as for 100. A smaller answer would be the better fix (not tried).
+From about 1,165 closures the same program is refused instead. That has another cause:
+[answer-size-limit.md](answer-size-limit.md).
 
 **Kind**
 - Slow compile
-- Rejected code that should be accepted, or a misleading diagnostic
 
 Found with a generator that looks for programs the compiler is slow on, and written up with Claude Code.

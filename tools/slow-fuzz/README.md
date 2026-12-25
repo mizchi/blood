@@ -74,6 +74,9 @@ which compiler versions it was run on.
 - [`blood check` time grows with the square of the length of a chain of constants](issues/constant-chain.md)
 - [a large function is refused with `inconsistent access input` and no source location](issues/answer-size-limit.md)
 
+[handoff.md](handoff.md) (in Japanese) explains the two compiler fixes made on this fork and how to
+continue them on another machine.
+
 ## Adding a part
 
 Add it to `Part`, `all_parts` and `place` in `src/recipe.blood` and give it text in `src/render.blood`.

@@ -1,6 +1,7 @@
 # [compiler] `blood check` time grows about cubically with the closures in one function
 
-> Draft of an issue for `anomalyco/blood`. Not sent.
+> Draft of an issue for `anomalyco/blood`. Not sent. This fork has the fix for the slowdown, not for the
+> error under "Also seen".
 
 **Version**
 - `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` (release)
@@ -56,7 +57,10 @@ From about 1,165 closures in one function, the same program is refused with no s
 error: inconsistent access input for 7:2
 ```
 
-I did not look for the cause of that one.
+The function's stored answer outgrows the 16 MiB that `blood_core.unpacked` (`pkg/core/identity.blood`)
+reads. With `decode_answer` (`compiler/query/schema.blood`) allowed 512 MiB, 1,500 closures pass. The
+answer seems to grow with the square of the closures: reading it took 14 times the instructions for 400
+as for 100. A smaller answer would be the better fix (not tried).
 
 **Kind**
 - Slow compile

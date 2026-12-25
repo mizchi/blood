@@ -68,6 +68,7 @@ which compiler versions it was run on.
 
 - [`blood check` takes 0.5 to 0.7 s after adding a function or changing a constant, about 10 ms after a body edit](issues/edit-fallback.md)
 - [`blood check` time grows about cubically with the closures in one function](issues/closures-in-one-function.md)
+  (fixed on this fork)
 - [`blood check` overflows its stack on a function with many consecutive `for` loops](issues/loops-stack-overflow.md)
 - [`blood check` time grows with the square of the length of a chain of constants](issues/constant-chain.md)
 

@@ -37,17 +37,22 @@ priv fn build_callee_oracle_in(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row:
     build_callee_oracle_in_caps(g, owner, self_row, env, mut domains, slot_sigs, self_sig, group_sigs, [])?
 }
 
+/// `build_callee_oracle_in` for a closure body whose captures may be formals (`cap_formal`). A body
+/// that makes no closure looks its callees up in `owner`'s table.
 priv fn build_callee_oracle_in_caps(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut domains: BodyDomains, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>) -> CalleeOracle fails { blood.Unsupported } {
-    let cl_tbl = if g.closures.rows.len() != 0 { g } else { owner }
+    // Pass the table on in each branch. A `let` would copy the whole `Cfg` once per closure, which
+    // made a check about cubic in the closures of one function.
+    if g.closures.rows.len() != 0 {
+        build_callee_oracle_with_tbl(g, owner, g, self_row, env, mut domains, slot_sigs, self_sig, group_sigs, cap_formal)?
+    } else {
+        build_callee_oracle_with_tbl(g, owner, owner, self_row, env, mut domains, slot_sigs, self_sig, group_sigs, cap_formal)?
+    }
+}
+
+priv fn build_callee_oracle_with_tbl(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut domains: BodyDomains, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>) -> CalleeOracle fails { blood.Unsupported } {
     let seen: Vec<u8> = []
     let type_memo = type_memo_new()
     build_callee_oracle_rec(g, owner, cl_tbl, self_row, env, mut domains, slot_sigs, self_sig, group_sigs, cap_formal, mut seen, mut type_memo, false)?
-}
-
-priv fn build_callee_oracle_with_tbl(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut domains: BodyDomains, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>) -> CalleeOracle fails { blood.Unsupported } {
-    let seen: Vec<u8> = []
-    let type_memo = type_memo_new()
-    build_callee_oracle_rec(g, owner, cl_tbl, self_row, env, mut domains, slot_sigs, self_sig, group_sigs, [], mut seen, mut type_memo, false)?
 }
 
 priv fn build_callee_oracle_rec(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut domains: BodyDomains, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>, mut seen: Vec<u8>, mut memo: TypeMemo, slot_sigs_seeded: bool) -> CalleeOracle fails { blood.Unsupported } {

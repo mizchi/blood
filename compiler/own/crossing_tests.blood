@@ -777,6 +777,26 @@ test "build_callee_oracle_in keeps self_sig for spliced captures with zero survi
     assert solved_nc[0].oracle.self_sig is Option.None && solved_nc[0].oracle.call_captures.len() == 0
 }
 
+/// Heap allocations of building the first closure's oracle, in a function that makes `n` closures.
+priv fn cxt_oracle_allocs(n: u64) -> u64 fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let calls = "acc = apply(acc, |v: u64| -> u64 { v ^ 1u64 }); ".repeat(n)
+    let src = "fn apply(x: u64, f: (u64) -> u64) -> u64 { f(x) }\nfn many(x: u64) -> u64 { let acc: u64 = x; ${calls}acc }"
+    let p = compile_probe_closed(src, ".many")?
+    assert p.cfg.closures.rows.len() == n
+    let body = check_closure_input(p.cfg, p.cfg.closures.rows[0])?
+    assert body.closures.rows.len() == 0
+    let d = build_body_domains_from(body, p.env, p.callees, [])?
+    let before = std.perf.heap_allocs()
+    let o = build_callee_oracle_in(body, p.cfg, .None, p.env, mut d, p.callees, .None, [])?
+    let spent = std.perf.heap_allocs() - before
+    assert o.op_sig_idx.len() == body.ops.rows.len()
+    spent
+}
+
+test "build_callee_oracle_in does not copy the function around a closure" {
+    assert cxt_oracle_allocs(40)? == cxt_oracle_allocs(2)?
+}
+
 priv fn cxt_spliced_member_case(caller_src: str, peer_src: str, rewrite_outer: bool) -> (str, Vec<CheckedBody>, blood.Sigs) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
     let hdr = "struct Pair { a: u64, b: u64 }\n@inline fn touch(mut x: u64, f: || -> ()) { x = 1u64; f() }\n@inline fn drop_cb(mut x: u64, _f: || -> ()) { x = 1u64 }\n"
     let full = "${CXT_PROBE_HDR}${hdr}${peer_src}\n${caller_src}"

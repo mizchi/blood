@@ -1100,10 +1100,13 @@ pub struct Row { a: u64 = 1u64 }
     }
 }
 
-test "lsp_backend: full-stage fallback after staged-only head still attaches std proofs" {
+test "lsp_backend: a struct added after a staged-only head attaches std proofs, by overlay or full stage" {
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
+        let saved = bp_save_env(["BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY"])
+        defer bp_restore_env(saved)
+        bp_unsetenv("BLOOD_VERIFY")
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-staged-proofs")?
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
         let std_src = "$dir/std_src"
@@ -1138,36 +1141,40 @@ test "lsp_backend: full-stage fallback after staged-only head still attaches std
         assert !(std.sys.Fs.exists("${k2_cache_dir(db)}/HEAD") ?? true)
         let db_before = lt_tree_snapshot(db)?
 
-        // A new non-plain declaration in an existing file makes checkout_edit_with_disk fall back
-        // to the full-stage importer; the refresh must still attach frozen std proofs.
-        let be = lsp_backend_new(LspBackendConfig { root: app.clone(), db: db.clone(), std_store: .Some(sysroot.clone()), identity: id.clone() })
-        defer lsp_backend_close(mut be)
+        // checkout_edit_with_disk declines a new non-plain declaration in an existing file. The
+        // refresh must attach frozen std proofs whether the overlay takes it or, with the
+        // snapshot turned off, the full-stage importer.
         let main_uri = blood.lsp.path_to_uri("$app/src/main.blood")?
-        let edited_src = "namespace app;\n\npub fn main() -> u64 {\n    std.dbl(3)\n}\n\n"
-        edited_src.push("pub struct Added { x: u64 }\n")
-        provide { LtProofStore("$resolved_sysroot/") } {
-            let r0 = provide { LtProofCountFs } {
-                lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1i64, edited_src) })
+        let edited_src = "namespace app;\n\npub fn main() -> u64 {\n    std.dbl(3)\n}\n\npub struct Added { x: u64 }\n"
+        for snapshot in ["", "0"] {
+            blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", snapshot)
+            let be = lsp_backend_new(LspBackendConfig { root: app.clone(), db: db.clone(), std_store: .Some(sysroot.clone()), identity: id.clone() })
+            defer lsp_backend_close(mut be)
+            provide { LtProofStore("$resolved_sysroot/") } {
+                let r0 = provide { LtProofCountFs } {
+                    lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1i64, edited_src.clone()) })
+                }
+                match lt_diags_for(r0, main_uri) {
+                    .Some((_, diags)) => assert diags.len() == 0u64
+                    .None => assert false
+                }
+                let counts = LtProofGate.snapshot()
+                assert counts.proof_stats >= 1u64
+                // During this DidOpen, QueryStd.proofs_at verifies the sysroot
+                // bundle via packaged.ready() (StdSource.open), opening std.proof once and
+                // checking intern.pack/memo.pack; seed_std then re-reads std.proof via
+                // source.read_proof() and itself reopens intern.pack/memo.pack, so those
+                // counters cover both passes.
+                assert counts.proof_opens >= 2u64
+                assert counts.intern_opens >= 1u64
+                assert counts.memo_opens >= 1u64
             }
-            match lt_diags_for(r0, main_uri) {
-                .Some((_, diags)) => assert diags.len() == 0u64
-                .None => assert false
-            }
-            let counts = LtProofGate.snapshot()
-            assert counts.proof_stats >= 1u64
-            // During this full-stage DidOpen, QueryStd.proofs_at verifies the sysroot
-            // bundle via packaged.ready() (StdSource.open), opening std.proof once and
-            // checking intern.pack/memo.pack; seed_std then re-reads std.proof via
-            // source.read_proof() and itself reopens intern.pack/memo.pack, so those
-            // counters cover both passes.
-            assert counts.proof_opens >= 2u64
-            assert counts.intern_opens >= 1u64
-            assert counts.memo_opens >= 1u64
+            assert be.scratch_db is .None
+            assert (be.std_lib.files is .Some(_)) == (snapshot == "0")
+            assert lt_tree_eq(lt_tree_snapshot(db)?.view_of(), db_before.view_of())
+            assert lt_tree_eq(lt_tree_snapshot(sysroot)?.view_of(), sysroot_before.view_of())
         }
-        assert be.scratch_db is .None
-        assert be.std_lib.files is .Some(_)
-        assert lt_tree_eq(lt_tree_snapshot(db)?.view_of(), db_before.view_of())
-        assert lt_tree_eq(lt_tree_snapshot(sysroot)?.view_of(), sysroot_before.view_of())
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
 
         // A cold workspace with no head on disk opens a scratch store and attaches proofs
         // through the overlay path without reading staged markers from its configured db path.

@@ -455,6 +455,8 @@ priv fn StdSourcesRaw.probe(s: StdSourcesRaw, key: blood_core.DefName) -> Option
 struct StdOverlay {
     prefetch: Set<u64> = Set.new()
     prefix: Option<blood.store_v2.StdGenesis> = .None
+    /// The store already holds these declarations, so this batch adds none of them.
+    priv held: bool = false
     catalog: Option<StdSummary> = .None
     sources: blood.ingest.FrozenLookup<blood_core.DefName, ItemSource> = blood.ingest.FrozenLookup.empty()
     /// Authenticated `std.sources` buffer kept packed (O(1) framing check at open, probed
@@ -473,11 +475,19 @@ fn StdOverlay.source(s: StdOverlay, name: blood_core.DefName, request: blood.emi
 const STD_NAMES_DOMAIN: str = "b2.drive.std-names.v3"
 const STD_SOURCES_DOMAIN: str = "b2.drive.std-sources.v3"
 
+/// How many library declarations the batch's own registry leaves out.
 fn StdOverlay.records(s: StdOverlay) -> u64 {
     let n = 0u64
     if s.catalog is .Some(c) { for group in c.groups { n += group.count } }
     n
 }
+
+/// How many library rows this batch adds to the store: every one on an empty store, none on a
+/// store that already holds them.
+pub fn StdOverlay.added(s: StdOverlay) -> u64 { if s.held { 0u64 } else { s.records() } }
+
+/// Whether this batch mounts the library into an empty store, so its certified proofs apply.
+pub fn StdOverlay.mounts(s: StdOverlay) -> bool { s.catalog is .Some(_) && !s.held }
 
 fn StdOverlay.pack_estimate(s: StdOverlay, decls_len: u64, runtime_len: u64) -> u64 {
     let est = runtime_len * 64u64 + decls_len * 96u64 + 64u64
@@ -637,9 +647,16 @@ priv fn open_genesis_with(dir: str, key: blood_core.ContentDigest, emit: bool, d
     }
     let g = pack ?? return .None
     let tables = raw ?? return .None
-    if tables.catalog != g.catalog() { return .None }
+    let (overlay, table) = std_overlay_of(move tables, g.catalog(), emit) ?? return .None
+    overlay.prefix = .Some(move g)
+    .Some((move overlay, move table))
+}
+
+/// The binder's half of a sealed library, once its tables are the ones `catalog` certifies.
+priv fn std_overlay_of(move tables: StdTables, catalog: blood_core.ContentDigest, emit: bool) -> Option<(StdOverlay, StdNames)> {
+    if tables.catalog != catalog { return .None }
     let table = blood_core.unpacked_within<StdNames>(tables.names, STD_PACK_LIMIT) ?? return .None
-    let overlay = StdOverlay { prefix: .Some(move g) }
+    let overlay = StdOverlay {}
     if emit {
         let src_digest = tables.sources_digest ?? blood_core.digest(STD_SOURCES_DOMAIN, tables.sources)
         if src_digest != table.summary.sources { return .None }
@@ -1263,6 +1280,23 @@ priv fn QueryStd.genesis_at(mut lib: QueryStd, mut disk: blood.drive_core.Disk, 
     built
 }
 
+/// [[QueryStd.genesis]] for a store that already holds this library: the names to bind against
+/// and, sorted by name, the rows the store holds beside it. The rows themselves stay where they
+/// are, so only the name tables are read. `.None` unless the store proves every library row is
+/// still the sealed one; the complete importer then decides.
+priv fn QueryStd.held(lib: QueryStd, mut owner: blood.store_v2.Session, dir: str, emit: bool) -> Option<(StdOverlay, StdNames, Vec<blood_core.DefEntry>)> needs { std.sys.Fs } {
+    let bundle = std_bundle(lib.dir, lib.key)
+    let roots: Vec<str> = if lib.dir != "" && bundle != dir { [bundle.clone(), dir.clone()] } else { [dir.clone()] }
+    for root in roots {
+        let Some((catalog, rows)) = owner.backing_genesis_rows(lib.key, blood.query.LIBRARY_WRITER, root) else { continue }
+        let tables = if lib.k2 && root == bundle { read_k2_tables(lib, bundle) ?? return .None } else { read_std_tables(root, emit) }
+        let Some((overlay, table)) = std_overlay_of(move tables ?? continue, catalog, emit) else { continue }
+        overlay.held = true
+        return .Some((move overlay, move table, move rows))
+    }
+    .None
+}
+
 priv fn query_std_path_basename(path: str) -> str {
     let start = 0u64
     for i in 0..path.len() {
@@ -1340,12 +1374,13 @@ priv fn query_std_check_selects_hit(names: Vec<str>, selects: blood.ingest.Froze
     false
 }
 
+/// Bind only the checkout's own files, all of them, against the sealed library's names. An empty
+/// store mounts the library with them; a store that still holds it untouched keeps its rows.
 /// Fail back to the complete importer on a potential overlap: it, not
 /// the accelerator, decides duplicate labels, impl claims and diagnostics.
 fn QueryStd.overlay(mut lib: QueryStd, mut disk: blood.drive_core.Disk, root: str, location: Option<str>, cmd: Command, mut owner: blood.store_v2.Session, delta: blood.ingest.IngestDelta, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, test_paths: Set<str> = Set.new()) -> Option<Vec<blood_core.EditOp>> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let dir = std.path.parent(location ?? return .None) ?? return .None
-    if owner.owner().generation.value != 0 ||
-        blood.drive_core.env_value_disabled(blood.drive_core.env_text("BLOOD_STD_SNAPSHOT")) ||
+    if blood.drive_core.env_value_disabled(blood.drive_core.env_text("BLOOD_STD_SNAPSHOT")) ||
         query_std_verify_full() { return .None }
     let selectors: Vec<str> = []
     let emit = match cmd {
@@ -1372,21 +1407,25 @@ fn QueryStd.overlay(mut lib: QueryStd, mut disk: blood.drive_core.Disk, root: st
         if blood.ingest.pkg_id_of_path(lib.packages, path) != blood.ingest.pkg_id_of_path(delta.pkgs, path) { return .None }
     }
     let started = std.rt.monotonic_ns()
-    let (overlay, table) = lib.genesis(mut disk, dir, location, emit) ?? return .None
+    let (overlay, table, rows) = if owner.owner().generation.value == 0 {
+        let (mounted, names) = lib.genesis(mut disk, dir, location, emit) ?? return .None
+        let beside: Vec<blood_core.DefEntry> = []
+        (move mounted, move names, move beside)
+    } else { lib.held(mut owner, dir, emit) ?? return .None }
     if cmd is .Build { entry, .. } && (table.selects.probe(entry) is .Some(_) || (!entry.ends_with(".blood") && table.selects.probe(normalize_raw_ident_path(entry)) is .Some(_))) { return .None }
     if query_std_check_selects_hit(selectors, table.selects) { return .None }
     let prep = std.rt.monotonic_ns() - started
     let local = ImportSites {}
     let decls: Vec<V2Decl> = []
     let index = blood.query.MethodIndex { library: move table.methods }
-    let edits = import_query_batch(mut owner, lib, delta, .WhenClean, [], workers, packages, mut decls, mut local, mut index, .Some(move table.names), test_paths) ?? return .None
+    let edits = import_query_batch(mut owner, lib, delta, .WhenClean, [], workers, packages, mut decls, mut local, mut index, .Some((move table.names, move rows)), test_paths) ?? return .None
     let wanted = qv2_runtime_labels()
     for d in decls { if wanted.contains(blood.declared_join(d.name.ns, d.name.label)) { return .None } }
     overlay.catalog = .Some(move table.summary)
     overlay.prefetch = blood.query.referenced_std(edits)
     if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
         provide { std.sys.SystemStdio } {
-            std.sys.Stdio.eprintln("genesis std=${overlay.records()} mount_ns=$prep rows=${if lib.files is .Some(_) { overlay.records() } else { 0u64 }} local=${edits.len()}")
+            std.sys.Stdio.eprintln("genesis std=${overlay.added()} mount_ns=$prep rows=${if lib.files is .Some(_) { overlay.added() } else { 0u64 }} local=${edits.len()}")
         }
     }
     local.library = move overlay

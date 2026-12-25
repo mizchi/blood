@@ -860,7 +860,7 @@ pub fn vnt_k2_close_files(f: VntK2, user_files: Vec<(str, str)>, entry_name: str
         let sites = blood.drive.ImportSites {}
         let index = blood.query.MethodIndex { library: move table.methods }
         let edits = try {
-            blood.drive.import_query_batch(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 4, names.clone(), mut registry, mut sites, mut index, .Some(move table.names))?
+            blood.drive.import_query_batch(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 4, names.clone(), mut registry, mut sites, mut index, .Some((move table.names, [])))?
         } catch {
             blood.drive.ImportFault.Rejected(fs) => {
                 let diags: Vec<blood.Diag> = []

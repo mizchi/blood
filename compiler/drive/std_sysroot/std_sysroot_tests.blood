@@ -168,6 +168,184 @@ test "fresh overlay and complete importer produce identical head and catalog; ov
     }
 }
 
+/// One checkout file as an import sees it.
+priv fn qs_held_file(path: str, text: str) -> blood.ingest.DeltaOp {
+    .Upsert { unit: blood.ingest.SourceUnit { path: path.clone(), batch: "app", text: text.clone() } }
+}
+
+/// The first definition a store holds under `writer`.
+priv fn qs_first_row(mut owner: blood.store_v2.Session, writer: u64) -> blood_core.DefEntry needs { std.sys.Fs } fails { NotFound } {
+    let rows = owner.admit_catalog() ?? fail NotFound {}
+    for row in rows { if row.id.hi == writer { return row.clone() } }
+    fail NotFound {}
+}
+
+test "an overlay on a grown store plans exactly the complete importer's edits; a moved library row takes the complete path" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let saved = bp_save_env(["BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY"])
+        defer { bp_restore_env(saved) }
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        bp_unsetenv("BLOOD_VERIFY")
+        let dir = std.os.temp_dir(sse_tmp(), "b2-held-overlay")?
+        defer {
+            k2_test_thaw("$dir/sysroot")
+            std.os.remove_all(dir) ?? ()
+        }
+        k2_test_seed("$dir/src")?
+        let disk = blood.drive_core.system_disk()
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 61, b: 62, c: 63, d: 64 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: identity.clone() }
+        assert build_query_std_in(mut disk, "$dir/src", "$dir/sysroot", env)?.code == 0u8
+        let sealed = query_std(mut disk, "$dir/sysroot", identity.image)?
+        let (program, first) = qs_test_app_program(sealed)
+        let location = Option.Some("$dir/cache/std.pack")
+        let cmd = Command.Check { names: [] }
+        let cuts = blood.store_v2.Cuts {}
+
+        // A first check mounts the library: every library row belongs to the batch.
+        let app = "$dir/app"
+        let .Ok(seeded) = qv2_open_writer(app, 7, "main") else { fail NotFound {} }
+        let lib0 = sealed.clone()
+        let decls0: Vec<V2Decl> = []
+        let sites0 = ImportSites {}
+        let mounted = lib0.overlay(mut disk, dir, location, cmd, mut seeded, first, 1, program.names, mut decls0, mut sites0) ?? fail NotFound {}
+        assert sites0.library.mounts() && sites0.library.added() == 1
+        let _ = blood.query.ingest_mounted(mut seeded, move mounted, move sites0.library.prefix)?
+        seeded.publish(mut cuts)?
+        assert seeded.owner().generation.value == 1
+
+        let a = "namespace app; pub fn call() -> u64 { std.helper(4) }"
+        let b = "namespace app; pub fn both() -> u64 { std.helper(call()) }"
+        let same: Vec<blood.ingest.DeltaOp> = [qs_held_file("app/a.blood", a), qs_held_file("app/b.blood", b)]
+        let added: Vec<blood.ingest.DeltaOp> = [qs_held_file("app/a.blood", "$a pub fn more() -> u64 { call() }"), qs_held_file("app/b.blood", b)]
+        let used: Vec<blood.ingest.DeltaOp> = [
+            qs_held_file("app/a.blood", "$a pub fn more() -> u64 { std.helper(5) }")
+            qs_held_file("app/b.blood", "namespace app; pub fn both() -> u64 { std.helper(more()) }")
+        ]
+        let kinds: Vec<blood.ingest.DeltaOp> = [
+            qs_held_file("app/a.blood", "$a pub const TWO: u64 = 2; pub struct Pt { x: u64 } pub fn Pt.get(p: Pt) -> u64 { p.x + TWO }")
+            qs_held_file("app/b.blood", b)
+        ]
+        let removed: Vec<blood.ingest.DeltaOp> = [qs_held_file("app/a.blood", a)]
+        let renamed: Vec<blood.ingest.DeltaOp> = [qs_held_file("app/a.blood", a), qs_held_file("app/b.blood", "namespace app; pub fn pair() -> u64 { std.helper(call()) }")]
+        let cases: Vec<(Vec<blood.ingest.DeltaOp>, u64)> = [
+            (move same, 0u64), (move added, 1u64), (move used, 2u64), (move kinds, 3u64), (move removed, 1u64), (move renamed, 2u64)
+        ]
+        for (ops, count) in move cases {
+            let delta = blood.ingest.IngestDelta { pkgs: program.pkgs.clone(), ops }
+            let grown = blood.store_v2.recover_tip(app)?
+            let lib = sealed.clone()
+            let decls: Vec<V2Decl> = []
+            let sites = ImportSites {}
+            let edits = lib.overlay(mut disk, dir, location, cmd, mut grown, delta, 1, program.names, mut decls, mut sites) ?? fail NotFound {}
+            // Nothing of the library was read back from source or planned again.
+            assert lib.files is .None && sites.library.prefix is .None
+            assert sites.library.records() == 1 && sites.library.added() == 0 && !sites.library.mounts()
+            assert edits.len() == count
+
+            let complete = blood.store_v2.recover_tip(app)?
+            let full = sealed.clone()
+            full.load(mut disk, .None)?
+            let all: Vec<V2Decl> = []
+            let full_sites = ImportSites {}
+            let oracle = import_query_edits(mut complete, full, delta, .WhenClean, [], 1, program.names, mut all, mut full_sites)?
+            assert blood_core.packed(edits) == blood_core.packed(oracle)
+            assert sites.library.pack(move decls, []) == blood_core.packed(CheckoutCatalog { declarations: all, runtime: [] })
+            assert blood.query.ingest_mounted(mut grown, move edits, .None)?.snapshot == blood.query.ingest_k2(mut complete, move oracle)?.snapshot
+        }
+
+        // A label the library already owns is the complete importer's to report.
+        let clash = blood.ingest.IngestDelta { pkgs: program.pkgs.clone(), ops: [qs_held_file("app/a.blood", "namespace std; pub fn helper() -> u64 { 0 }")] }
+        let clashing = blood.store_v2.recover_tip(app)?
+        let clash_lib = sealed.clone()
+        let clash_decls: Vec<V2Decl> = []
+        let clash_sites = ImportSites {}
+        assert clash_lib.overlay(mut disk, dir, location, cmd, mut clashing, clash, 1, program.names, mut clash_decls, mut clash_sites) is .None
+
+        // Once a library row moved, its sealed names describe another library.
+        let moved = blood.store_v2.recover_tip(app)?
+        let row = qs_first_row(mut moved, blood.query.LIBRARY_WRITER)?
+        let _ = blood.query.ingest_k2(mut moved, [.RenameDef { id: row.id, name: blood_core.DefName { label: "other", ..row.name.clone() } }])?
+        moved.publish(mut cuts)?
+        let moved_lib = sealed.clone()
+        let moved_decls: Vec<V2Decl> = []
+        let moved_sites = ImportSites {}
+        assert moved_lib.overlay(mut disk, dir, location, cmd, mut moved, first, 1, program.names, mut moved_decls, mut moved_sites) is .None
+
+        // The complete importer's own store never pinned the sealed library.
+        let .Ok(plain) = qv2_open_writer("$dir/plain", 7, "main") else { fail NotFound {} }
+        let plain_lib = sealed.clone()
+        plain_lib.load(mut disk, .None)?
+        let plain_decls: Vec<V2Decl> = []
+        let plain_sites = ImportSites {}
+        let whole = import_query_edits(mut plain, plain_lib, first, .WhenClean, [], 1, program.names, mut plain_decls, mut plain_sites)?
+        let _ = blood.query.ingest_k2(mut plain, move whole)?
+        plain.publish(mut cuts)?
+        let late = sealed.clone()
+        let late_decls: Vec<V2Decl> = []
+        let late_sites = ImportSites {}
+        assert late.overlay(mut disk, dir, location, cmd, mut plain, first, 1, program.names, mut late_decls, mut late_sites) is .None
+    }
+}
+
+test "adding, changing and removing declarations re-checks without reading the mounted library again" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let saved = bp_save_env(["BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY", "BLOOD_QUERY_V2_COLD", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(saved) }
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        bp_unsetenv("BLOOD_VERIFY")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        let raw_dir = std.os.temp_dir(sse_tmp(), "b2-held-check")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        defer {
+            k2_test_thaw("$dir/sysroot")
+            std.os.remove_all(dir) ?? ()
+        }
+        std.sys.Fs.make_dir_all("$dir/host-cache")?
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/host-cache")
+        blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/host-cache")
+        k2_test_seed("$dir/src")?
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 81, b: 82, c: 83, d: 84 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: id.clone() }
+        assert build_query_std_in(mut disk, "$dir/src", "$dir/sysroot", env)?.code == 0
+        let sealed = query_std(mut disk, "$dir/sysroot", id.image)?
+        let app = "$dir/app"
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.Fs.write("$app/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        let base = "namespace app;\npub fn one() -> u64 { std.helper(1) }\n"
+        let prof = blood.drive_core.RunProfile.off()
+        let check = CliInvocation { db: "$dir/db", branch: "main", format: .Compact, cmd: .Check { names: [] } }
+        let texts: Vec<(str, u8)> = [
+            (base.clone(), 0u8)
+            ("${base}pub fn two() -> u64 { one() + std.helper(2) }\n", 0u8)
+            ("${base}pub const TWO: u64 = 2\npub fn two() -> u64 { one() + TWO }\n", 0u8)
+            ("${base}pub const TWO: u64 = 3\npub fn two() -> u64 { one() + TWO }\n", 0u8)
+            ("${base}pub struct Pt { x: u64 }\npub fn Pt.get(p: Pt) -> u64 { p.x }\n", 0u8)
+            ("${base}pub fn two() -> u64 { true }\n", 1u8)
+            (base.clone(), 0u8)
+        ]
+        for (text, code) in texts {
+            std.sys.Fs.write("$app/lib.blood", std.bytes.of_str(text))?
+            let lib = sealed.clone()
+            let out = qv2_run(check, app, mut lib, id, mut prof)?
+            assert out.code == code && lib.files is .None
+
+            // An empty store gives the same answer and, when clean, publishes the same catalog.
+            let fresh = CliInvocation { db: "$dir/fresh", ..check.clone() }
+            std.os.remove_all("$dir/fresh") ?? ()
+            let cold_lib = sealed.clone()
+            let cold = qv2_run(fresh, app, mut cold_lib, id, mut prof)?
+            assert out.code == cold.code && out.text == cold.text
+            if code == 0u8 {
+                assert std.sys.Fs.read("$dir/db/k2-cache/checkout.pack")? == std.sys.Fs.read("$dir/fresh/k2-cache/checkout.pack")?
+            }
+        }
+    }
+}
+
 fn k2_test_thaw(dir: str) needs { std.os.Libc, std.sys.Process } {
     if std.os.target_os() == 2u8 { return }
     let command = std.sys.Command { args: ["-R", "u+w", dir.clone()], ..std.sys.command("chmod") }

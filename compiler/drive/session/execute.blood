@@ -542,15 +542,15 @@ priv fn qv2_has_matching_staged_catalog(request: blood.query.QueryRequest, pre_e
     qv2_matching_staged_catalog_entry(request, pre_edit_pin) && qv2_read_matching_seal(request.cache_dir, pre_edit_pin) is .None
 }
 
-/// Whether an edit ran against an unaccepted staged catalog, covering both `checkout_edit`
-/// admission and the full-stage `import_query_edits` fallback (for example when adding a
-/// function to an existing file forces `fallback_full_stage`). Staged-catalog reuse
-/// (`sites.reuse is .Some(_) && sites.reuse_slot is .Staged`) returns true first with zero
-/// disk I/O; any other reuse or a mounted library catalog returns false. When
-/// `sites.reuse is .None && sites.library.catalog is .None` (such as `catalog_changed == true`
+/// Whether an edit ran against an unaccepted staged catalog, covering `checkout_edit`
+/// admission, an overlay on a store that already holds the library (for example when adding a
+/// struct to an existing file) and the full-stage `import_query_edits` fallback. Staged-catalog
+/// reuse (`sites.reuse is .Some(_) && sites.reuse_slot is .Staged`) returns true first with zero
+/// disk I/O; any other reuse or a freshly mounted library returns false. When
+/// `sites.reuse is .None && !sites.library.mounts()` (such as `catalog_changed == true`
 /// in `checkout_edit_finish`, a `demand = .Source` fallback in `prepare_readonly.blood`,
-/// which remains sound via `seed_std` matching `test_run/exec/entry.blood`, or the full-stage
-/// `import_query_edits` fallback), it checks `k2_head_is_staged_only` or a matching
+/// which remains sound via `seed_std` matching `test_run/exec/entry.blood`, a held overlay, or
+/// the full-stage `import_query_edits` fallback), it checks `k2_head_is_staged_only` or a matching
 /// `staged-catalog`. For the owning database cache (`same_cache`), a matching accepted seal
 /// short-circuits to false before reading `staged-catalog` (deduplicating the seal probe),
 /// and after a matching catalog entry it re-probes `qv2_read_matching_seal` to close the
@@ -563,7 +563,7 @@ priv fn qv2_edited_from_staged(db: str, pre_edit_pin: blood.query.CacheStamp, re
     if sites.reuse is .Some(_) && sites.reuse_slot is .Staged {
         return true
     }
-    if !(sites.reuse is .None) || !(sites.library.catalog is .None) {
+    if !(sites.reuse is .None) || sites.library.mounts() {
         return false
     }
     let same_cache = db != "" && request.cache_dir == k2_cache_dir(db)
@@ -580,12 +580,12 @@ priv fn qv2_edited_from_staged(db: str, pre_edit_pin: blood.query.CacheStamp, re
 }
 
 /// Whether the query wave should attach certified `std` proofs: either a fresh overlay
-/// mounted the library catalog, or a `checkout_edit`/full-stage `import_query_edits` fallback
+/// mounted the library, or a `checkout_edit`/held overlay/full-stage `import_query_edits` fallback
 /// ran against a disposable `staged-catalog` (before any `k2-cache/HEAD` seal exists) with a
 /// mounted upstream library, so `seed_std` can reuse `backing_genesis_delta` and seal
 /// `StdPrefix` on acceptance. Already-sealed unprefixed `HEAD` is never healed.
 priv fn qv2_wants_std_proofs(sites: ImportSites, upstream_mounted: bool, staged_edit: bool) -> bool {
-    sites.library.catalog is .Some(_) || (upstream_mounted && staged_edit)
+    sites.library.mounts() || (upstream_mounted && staged_edit)
 }
 
 priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut active_store_dir: str, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
@@ -1071,7 +1071,10 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     }
     if patch is .None {
         patch = lib.overlay(mut disk, root, std_cache, cmd, mut owner, capture.delta, workers, program.names, mut decls, mut sites, capture.test_paths)
-        if patch is .Some { admit_path = "overlay" }
+        if patch is .Some {
+            admit_path = "overlay"
+            staged_edit = qv2_edited_from_staged(db, pre_edit_pin, request, sites)
+        }
     }
     let (imported, projection) = if patch is .Some(edits) { (edits, CheckoutProjection.Complete) } else {
         lib.load(mut disk, std_cache)?
@@ -1098,7 +1101,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     // A path-only retry must never publish the original workspace index or seed its head.
     let projected = projection is .Projected(_)
     if projected { checkout = .None; scoped_checkout = .None }
-    let records = imported.len() + sites.library.records()
+    let records = imported.len() + sites.library.added()
     if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
         provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("admit verb=$verb path=$admit_path edits=$records") }
     }
@@ -1448,7 +1451,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         catalog = .Some(move table)
     }
     if qv2_wants_std_proofs(sites, request.upstream is .Some(_), staged_edit) {
-        if staged_edit && sites.library.catalog is .None && request.cache_dir == cache_root { request.staged_from = .Some(pre_edit_pin) }
+        if staged_edit && !sites.library.mounts() && request.cache_dir == cache_root { request.staged_from = .Some(pre_edit_pin) }
         lib.proofs(disk, std_cache, sites.library.prefetch.clone(), mut request)
     }
 

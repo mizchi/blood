@@ -144,6 +144,27 @@ pub fn Forest.entries(f: Forest, s: blood_core.Snapshot) -> Vec<blood_core.DefEn
     rows
 }
 
+/// The rows `head` holds beside `base`, sorted by name: `.None` when it changed, renamed or
+/// dropped any row of `base`. Reads only the pages where the two trees differ.
+pub fn Forest.rows_beside(f: Forest, base: blood_core.Snapshot, head: blood_core.Snapshot) -> Option<Vec<blood_core.DefEntry>> fails { Demand } {
+    let content = Map.new<blood_core.DefId, blood_core.ContentHash>()
+    for d in f.diff(base.image.definitions, head.image.definitions)? {
+        let .Some(raw) = d.new else { return .None }
+        if d.old is .Some(_) { return .None }
+        content.insert(unpack<blood_core.DefId>(d.key)?, unpack<blood_core.ContentHash>(raw)?)
+    }
+    let rows = Vec.with_capacity<blood_core.DefEntry>(content.len())
+    for d in f.diff(base.image.bindings, head.image.bindings)? {
+        let .Some(raw) = d.new else { return .None }
+        if d.old is .Some(_) { return .None }
+        let id = unpack<blood_core.DefId>(d.key)?
+        rows.push(blood_core.DefEntry { id, content: content.get(id) ?? fail damaged(), name: unpack<blood_core.DefName>(raw)? })
+    }
+    if rows.len() != content.len() { fail damaged() }
+    rows.sort_unstable_by(|a: blood_core.DefEntry, b: blood_core.DefEntry| -> Ordering { a.name.cmp(b.name) })
+    .Some(move rows)
+}
+
 pub fn Forest.files(f: Forest, s: blood_core.Snapshot) -> Vec<blood_core.AssetEntry> fails { Demand } {
     let rows: Vec<blood_core.AssetEntry> = []
     for d in f.diff(blood_core.ContentDigest.zero(), s.image.assets)? {

@@ -257,8 +257,8 @@ priv fn run_jobs(c: Cli, work: str, jobs: [Job]) -> Report needs { std.sys.Fs, s
     report
 }
 
-/// Empties the copy's store when another compiler filled it. Blood can read such a store, but then
-/// spends tens of seconds on every edit instead of a fraction of one.
+/// Empties the copy's store when another compiler filled it. v0.0.22 can read a store that a newer
+/// compiler wrote, but then spends seconds on every edit instead of a fraction of one.
 priv fn keep_store_for(work: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let mark = std.path.join(work, "compiler")
     let same = try { std.sys.Fs.exists(mark)? && std.sys.Fs.read_text(mark)? == version } catch {

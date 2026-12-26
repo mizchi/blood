@@ -1,0 +1,388 @@
+/// Recipes to Blood source. Every statement works on `x`, the function's argument, and `acc`, a
+/// local that each one reads and most write, so that any mix of parts is one valid program.
+namespace slow_fuzz
+
+/// One source file of a generated package.
+@derive(std.Eq)
+pub struct File { pub name: str, pub text: str }
+
+/// Declarations every program starts with. The runs that edit a program change `SEED` or `step`,
+/// which much of the program reads or calls.
+priv const PRELUDE: str = """
+namespace p
+
+@derive(Copy)
+pub struct Pair { pub a: u64, pub b: u64 }
+pub struct Owner { pub items: Vec<u64>, pub name: str }
+@derive(Copy)
+pub enum Pick { Zero, One(u64), Two { a: u64, b: u64 } }
+@derive(Copy)
+pub struct Bad { pub code: u64 }
+pub trait Twice { fn twice(v: Self) -> u64 }
+impl Twice for u64 { fn twice(v: u64) -> u64 { v.wrapping_mul(2) } }
+pub const SEED: u64 = 0x5eed
+pub fn step(x: u64) -> u64 { x ^ SEED }
+pub fn bump(mut x: u64) { x = x.wrapping_add(1) }
+pub fn risky(x: u64) -> u64 fails { Bad } { if x == 9 { fail Bad { code: x } } else { x } }
+pub fn maybe(x: u64) -> Option<u64> { if x == 3 { .None } else { .Some(x) } }
+pub fn pick(x: u64) -> Pick { if x == 0 { .Zero } else if x == 1 { .One(x) } else { .Two { a: x, b: 1 } } }
+pub fn two(x: u64) -> (u64, u64) { (x, x ^ 1) }
+pub fn own(x: u64) -> Owner { Owner { items: [x], name: "n" } }
+pub fn eat(move o: Owner) -> u64 { o.items.len() }
+pub fn look(o: Owner) -> view str { o.name }
+pub fn apply(x: u64, f: (u64) -> u64) -> u64 { f(x) }
+pub fn same<T>(move x: T) -> T { x }
+
+"""
+
+/// What an edit replaces, and with what.
+pub fn Op.change(op: Op) -> Option<(str, str)> {
+    match op {
+        .Body => .Some(("{ x ^ SEED }", "{ x ^ SEED ^ 1 }")),
+        .Const => .Some(("u64 = 0x5eed", "u64 = 0x5eee")),
+        .Add => .Some(("pub fn step(", "pub fn added() -> u64 { 1 }\npub fn step(")),
+        .Error => .Some(("{ x ^ SEED }", "{ x == SEED }")),
+        .Check | .Build => .None,
+    }
+}
+
+priv struct Writer {
+    priv out: str
+    priv files: Vec<File>
+    priv n: u64
+    priv id: u64 = 0
+    priv depth: u64 = 0
+    /// Functions of one `u64` that together reach everything, for a program that must be built.
+    priv roots: Vec<str>
+}
+
+priv fn Writer.fresh(mut w: Writer) -> u64 { w.id += 1; w.id }
+
+/// One line. The indent stops growing at eight levels, or a deep nest would be mostly spaces.
+priv fn Writer.line(mut w: Writer, text: str) {
+    for _ in 0..std.num.min(w.depth, 8) { w.out.push("    ") }
+    w.out.push(text)
+    w.out.push("\n")
+}
+
+priv fn Writer.copies(w: Writer, t: Times) -> u64 { if t is .Once { 1 } else { w.n } }
+
+priv fn uses(nodes: [Node], a: Part, b: Part) -> bool {
+    for one in nodes { if one.part == a || one.part == b || uses(one.inner, a, b) { return true } }
+    false
+}
+
+priv fn open(mut w: Writer, part: Part) -> str {
+    let i = w.fresh()
+    let close: str = "}"
+    match part {
+        .If => w.line("if acc > $i {"),
+        .IfElse => { w.line("if acc > $i {"); close = "} else { acc = acc ^ 1 }" },
+        .While => { w.line("let k$i: u64 = 0"); w.line("while k$i < 3 {"); w.line("    k$i += 1") },
+        .For => w.line("for k$i in 0..3 {"),
+        .Arm => { w.line("match acc {"); w.line("0 => {"); close = "}, _ => () }" },
+        .IfIs => w.line("if maybe(acc) is .Some(k$i) {"),
+        .Try => { w.line("try {"); w.line("    acc = risky(acc)?"); close = "} catch { Bad { .. } => () }" },
+        .Closure => { w.line("acc = apply(acc) { k$i =>"); close = "    k$i }" },
+        _ => w.line("{"),
+    }
+    w.depth += 1
+    close
+}
+
+priv fn close(mut w: Writer, text: str) { w.depth -= 1; w.line(text) }
+
+/// One statement. `last` is the name the previous copy bound, for parts that build on it. Returns
+/// a line to write at the end of the block, so that a value stays in use until there.
+priv fn statement(mut w: Writer, part: Part, mut last: str) -> str {
+    let i = w.fresh()
+    let late: str = ""
+    match part {
+        .Let => w.line("let a$i = acc ^ $i"),
+        .LetChain => {
+            w.line("let a$i = ${if last.is_empty() { "acc" } else { last }} ^ 1")
+            last = "a$i"
+        },
+        .Assign => w.line("acc = acc.wrapping_mul(3)"),
+        .Branch => w.line("if acc > $i { acc = acc ^ 1 }"),
+        .Return => w.line("if acc == $i { return x }"),
+        .LetElse => { w.line("let .Some(q$i) = maybe(acc) else { return x }"); w.line("acc = q$i") },
+        .Owned => w.line("let o$i = own(acc)"),
+        .OwnedUsed => { w.line("let v$i: Vec<u64> = [acc]"); late = "acc = acc ^ v$i.len()" },
+        .View => { w.line("let o$i = own(acc)"); w.line("let w$i = look(o$i)"); late = "acc = acc ^ w$i.len()" },
+        .ViewShared => { w.line("let w$i = look(base)"); late = "acc = acc ^ w$i.len()" },
+        .Push => w.line("buf.push(acc)"),
+        .Call => w.line("acc = step(acc)"),
+        .Catch => w.line("acc = risky(acc) catch { Bad { code } => code }"),
+        .Fallback => w.line("acc = risky(acc) ?? 1"),
+        .Struct => { w.line("let p$i = Pair { a: acc, b: $i }"); w.line("acc = p$i.a ^ p$i.b") },
+        .Field => { w.line("pair.b = acc"); w.line("acc = pair.a ^ $i") },
+        .Match => w.line("acc = match pick(acc) { .Zero => 0, .One(v) => v, .Two { a, b } => a ^ b }"),
+        .Lambda => w.line("acc = apply(acc) { v => v ^ $i }"),
+        .Defer => w.line("defer { bump(mut acc) }"),
+        .Borrow => w.line("bump(mut acc)"),
+        .Tuple => { w.line("let (h$i, l$i) = two(acc)"); w.line("acc = h$i ^ l$i") },
+        .Array => { w.line("let g$i: [u64; 4] = [acc, 1, 2, 3]"); w.line("acc = g$i[acc & 3]") },
+        .Index => w.line("acc = acc ^ buf[0]"),
+        .Generic => w.line("acc = same<u64>(acc)"),
+        .Method => w.line("acc = acc.twice()"),
+        .Clone => { w.line("let c$i = base.items.clone()"); late = "acc = acc ^ c$i.len()" },
+        .MoveIn => { w.line("let m$i = own(acc)"); w.line("acc = eat(move m$i)") },
+        .MoveChain => {
+            w.line(if last.is_empty() { "let n$i = own(acc)" } else { "let n$i = move $last" })
+            last = "n$i"
+        },
+        .MoveMaybe => { w.line("let m$i = own(acc)"); w.line("if acc == $i { acc = eat(move m$i) }") },
+        .Interp => { w.line("let s$i = \"k$$acc\""); late = "acc = acc ^ s$i.len()" },
+        .Assert => w.line("assert acc != $i"),
+        .Insert => w.line("table.insert($i, acc)"),
+        _ => (),
+    }
+    late
+}
+
+/// `n` copies of what `one` writes for each index, with `between` between them.
+priv fn repeat(n: u64, between: str, one: (u64) -> str) -> str {
+    let out: str = ""
+    for k in 0..n {
+        if k > 0 { out.push(between) }
+        out.push(one(k))
+    }
+    out
+}
+
+/// One statement with `n` terms.
+priv fn wide(mut w: Writer, part: Part, n: u64) {
+    let i = w.fresh()
+    let text = match part {
+        .Xors => "acc = ${repeat(n, " ^ ") { _ => "acc" }}",
+        .Dots => "acc = acc${repeat(n, "") { _ => ".wrapping_add(1)" }}",
+        .Calls => "acc = ${repeat(n, "") { _ => "step(" }}acc${repeat(n, "") { _ => ")" }}",
+        .Parens => "acc = ${repeat(n, "") { _ => "(x ^ " }}acc${repeat(n, "") { _ => ")" }}",
+        .ElseIfs => "acc = ${repeat(n, " else ") { k => "if acc == $k { ${k + 1} }" }} else { 0 }",
+        .Arms => "acc = match acc { ${repeat(n, ", ") { k => "$k => ${k ^ 1}" }}, _ => 0 }",
+        .TextArms => "acc = match \"k$$acc\" { ${repeat(n, ", ") { k => "\"k$k\" => $k" }}, _ => 0 }",
+        .Guards => "acc = match acc { ${repeat(n, ", ") { k => "v if v == $k => ${k ^ 1}" }}, _ => 0 }",
+        .List => "let l$i: Vec<u64> = [${repeat(n, ", ") { k => "$k" }}]",
+        .Holes => "let s$i = \"${repeat(n, "") { _ => "$$acc " }}\"",
+        .Text => "let s$i = \"${repeat(n, "") { _ => "lorem ipsum " }}\"",
+        .Fallbacks => "acc = ${repeat(n, " ?? ") { k => "maybe($k)" }} ?? 1",
+        .Ands => "if ${repeat(n, " && ") { k => "acc != $k" }} { acc = 1 }",
+        _ => "",
+    }
+    w.line(text)
+}
+
+priv fn block(mut w: Writer, nodes: [Node]) {
+    let late: Vec<str> = []
+    for node in nodes {
+        let copies = w.copies(node.times)
+        match node.part.place() {
+            .Holder if node.times is .Deep => {
+                let ends = [open(mut w, node.part) for _ in 0..copies]
+                block(mut w, node.inner)
+                while ends.try_pop() is .Some(end) { close(mut w, end) }
+            },
+            .Holder => for _ in 0..copies {
+                let end = open(mut w, node.part)
+                block(mut w, node.inner)
+                close(mut w, end)
+            },
+            .Wide => wide(mut w, node.part, if node.times is .Once { 2 } else { std.num.max(copies, 2) }),
+            _ => {
+                let last: str = ""
+                for _ in 0..copies {
+                    let line = statement(mut w, node.part, mut last)
+                    if !line.is_empty() { late.push(line) }
+                }
+            },
+        }
+    }
+    for line in late { w.line(line) }
+}
+
+/// One function that calls `calls` and then runs `body`.
+priv fn function(mut w: Writer, name: str, calls: Vec<str>, body: [Node]) {
+    w.line("pub fn $name(x: u64) -> u64 {")
+    w.depth += 1
+    w.line("let acc: u64 = x")
+    if uses(body, .Push, .Index) { w.line("let buf: Vec<u64> = [x]") }
+    if uses(body, .Field, .Field) { w.line("let pair = Pair { a: x, b: 1 }") }
+    if uses(body, .ViewShared, .Clone) { w.line("let base = own(x)") }
+    if uses(body, .Insert, .Insert) { w.line("let table: Map<u64, u64> = Map.new()") }
+    for c in calls { w.line("acc = acc ^ $c(acc)") }
+    block(mut w, body)
+    w.line("acc")
+    close(mut w, "}")
+}
+
+/// `n` functions and the calls between them.
+priv fn functions(mut w: Writer, node: Node) {
+    let b = w.fresh()
+    let n = w.copies(node.times)
+    for k in 0..n {
+        let calls: Vec<str> = match node.part {
+            .Chain if k > 0 => ["f${b}_${k - 1}"],
+            .Ring => ["f${b}_${(k + 1) % n}"],
+            .Layers => ["f${b}_${k - back}" for back in 1..4 if back <= k],
+            .Tree => ["f${b}_$kid" for kid in 2 * k + 1..2 * k + 3 if kid < n],
+            _ => [],
+        }
+        function(mut w, "f${b}_$k", calls, node.inner)
+        let is_root = match node.part { .Alone => true, .Chain | .Layers => k + 1 == n, .Ring | .Tree => k == 0, _ => false }
+        if is_root { w.roots.push("f${b}_$k") }
+    }
+    if node.part is .Fan {
+        function(mut w, "f${b}_all", ["f${b}_$k" for k in 0..n], [])
+        w.roots.push("f${b}_all")
+    }
+}
+
+/// A declaration and a function that uses it.
+priv fn declaration(mut w: Writer, node: Node) {
+    let b = w.fresh()
+    let n = w.copies(node.times)
+    let end = n - 1
+    let used: Option<str> = .None
+    match node.part {
+        .Fields | .FieldsDerived | .FieldsJson => {
+            if node.part is .FieldsDerived { w.line("@derive(std.Eq, std.Ord, std.Hash, std.Show)") }
+            if node.part is .FieldsJson { w.line("@derive(std.Json)") }
+            w.line("pub struct S$b {")
+            for k in 0..n { w.line("    pub a$k: u64") }
+            w.line("}")
+            used = .Some("let s = S$b { ${repeat(n, ", ") { k => "a$k: x" }} }\n    s.a0 ^ s.a$end")
+        },
+        .Variants | .VariantsDerived => {
+            if node.part is .VariantsDerived { w.line("@derive(std.Eq, std.Ord, std.Hash, std.Show)") }
+            w.line("pub enum V$b {")
+            for k in 0..n { w.line("    C$k(u64)") }
+            w.line("}")
+            w.line("pub fn v${b}_of(v: V$b) -> u64 {\n    match v {")
+            for k in 0..n { w.line("        .C$k(v) => v ^ $k,") }
+            w.line("    }\n}")
+            used = .Some("v${b}_of(V$b.C$end(x))")
+        },
+        .Structs | .StructsCopy => {
+            for k in 0..n {
+                if node.part is .StructsCopy { w.line("@derive(Copy)") }
+                w.line(if k == 0 { "pub struct S${b}_0 { pub v: u64 }" } else { "pub struct S${b}_$k { pub inner: S${b}_${k - 1}, pub v: u64 }" })
+            }
+            w.line("pub fn s$b(s: S${b}_$end) -> u64 { s.v }")
+        },
+        .Options => w.line("pub fn o$b(o: ${repeat(n, "") { _ => "Option<" }}u64${repeat(n, "") { _ => ">" }}) -> bool { o is .None }"),
+        .Impls | .Instances => for k in 0..n {
+            w.line("pub struct I${b}_$k { pub v: u64 }")
+            if node.part is .Impls {
+                w.line("impl Twice for I${b}_$k { fn twice(v: Self) -> u64 { v.v ^ $k } }")
+                w.line("pub fn i${b}_$k(x: u64) -> u64 { I${b}_$k { v: x }.twice() }")
+            } else {
+                w.line("pub fn i${b}_$k(x: u64) -> u64 { same<I${b}_$k>(I${b}_$k { v: x }).v }")
+            }
+            w.roots.push("i${b}_$k")
+        },
+        .Methods => {
+            w.line("pub trait M$b {")
+            for k in 0..n { w.line("    fn m${b}_$k(v: Self) -> u64") }
+            w.line("}\nimpl M$b for u64 {")
+            for k in 0..n { w.line("    fn m${b}_$k(v: u64) -> u64 { v ^ $k }") }
+            w.line("}")
+            used = .Some("x.m${b}_0() ^ x.m${b}_$end()")
+        },
+        .GenericChain => {
+            for k in 0..n {
+                w.line(if k == 0 { "pub fn g${b}_0<T>(move x: T) -> T { x }" } else { "pub fn g${b}_$k<T>(move x: T) -> T { g${b}_${k - 1}<T>(move x) }" })
+            }
+            used = .Some("g${b}_$end<u64>(x)")
+        },
+        .Params => {
+            w.line("pub fn p${b}_many(${repeat(n, ", ") { k => "a$k: u64" }}) -> u64 { a0 ^ a$end }")
+            used = .Some("p${b}_many(${repeat(n, ", ") { _ => "x" }})")
+        },
+        .Consts => {
+            for k in 0..n { w.line(if k == 0 { "pub const C${b}_0: u64 = SEED" } else { "pub const C${b}_$k: u64 = C${b}_${k - 1} ^ 1" }) }
+            used = .Some("x ^ C${b}_$end")
+        },
+        .Table => {
+            w.line("pub const T$b: [u64; $n] = [${repeat(n, ", ") { k => "$k" }}]")
+            used = .Some("T$b[x % $n]")
+        },
+        .Fails => {
+            for k in 0..n { w.line("@derive(Copy)\npub struct F${b}_$k { pub v: u64 }") }
+            w.line("pub fn e${b}_raise(x: u64) -> u64 fails { ${repeat(n, ", ") { k => "F${b}_$k" }} } {")
+            for k in 0..n { w.line("    if x == $k { fail F${b}_$k { v: x } }") }
+            w.line("    x\n}")
+            used = .Some("e${b}_raise(x) catch { ${repeat(n, ", ") { k => "F${b}_$k { v } => v" }} }")
+        },
+        .Services => {
+            for k in 0..n {
+                w.line("pub service Sv${b}_$k { fn op(x: u64) -> u64; }")
+                w.line("pub layer Sv${b}_$k.Plain: Sv${b}_$k { fn op(x: u64) -> u64 { x ^ $k } }")
+            }
+            w.line("pub fn n${b}_ask(x: u64) -> u64 needs { ${repeat(n, ", ") { k => "Sv${b}_$k" }} } {")
+            w.line("    let acc: u64 = x")
+            for k in 0..n { w.line("    acc = acc ^ Sv${b}_$k.op(acc)") }
+            w.line("    acc\n}")
+            used = .Some("provide { ${repeat(n, ", ") { k => "Sv${b}_$k.Plain" }} } { n${b}_ask(x) }")
+        },
+        .Tests => for k in 0..n { w.line("test \"t$b $k\" { assert step($k) != 1000000 }") },
+        .Comments => for k in 0..n { w.line("// Line $k says nothing that matters.") },
+        .Files => for k in 0..n {
+            w.files.push(File { name: "m${b}_$k.blood", text: "namespace p.m${b}_$k\n\npub fn f(x: u64) -> u64 { p.step(x) ^ $k }\n" })
+            w.roots.push("p.m${b}_$k.f")
+        },
+        _ => (),
+    }
+    if used is .Some(expr) {
+        w.line("pub fn u$b(x: u64) -> u64 {\n    $expr\n}")
+        w.roots.push("u$b")
+    }
+}
+
+/// Functions one level of the entry program calls; more would make the entry itself the big one.
+priv const FAN: u64 = 32
+
+/// The source of `r` at size `n`. With `entry`, also a `main` that reaches every function, through
+/// groups of `FAN`.
+pub fn render(r: Recipe, n: u64, entry: bool) -> Vec<File> {
+    let w = Writer { out: PRELUDE.clone(), files: [], n: std.num.max(n, 1), roots: [] }
+    for item in r.items { if item.part.place() is .Function { functions(mut w, item) } else { declaration(mut w, item) } }
+    if entry {
+        let level: Vec<str> = std.mem.take(mut w.roots)
+        while level.len() > FAN {
+            let next: Vec<str> = []
+            for at in 0..(level.len() + FAN - 1) / FAN {
+                let name = "go${w.fresh()}"
+                function(mut w, name, level[at * FAN..std.num.min((at + 1) * FAN, level.len())].to_vec(), [])
+                next.push(name)
+            }
+            level = move next
+        }
+        function(mut w, "go", level, [])
+        w.line("pub fn main() -> u8 { if go(1) == 0 { 1 } else { 0 } }")
+    }
+    let Writer { out, files, .. } = move w
+    files.push(File { name: "lib.blood", text: out })
+    files
+}
+
+pub fn bytes_of(files: [File]) -> u64 {
+    let total: u64 = 0
+    for f in files { total += f.text.len() }
+    total
+}
+
+/// No recipe is grown past this many copies.
+priv const MOST: u64 = 1_000_000
+
+/// The largest `n`, up to `MOST`, whose program stays within `bytes`.
+pub fn size_for(r: Recipe, bytes: u64, entry: bool) -> u64 {
+    let lo: u64 = 1
+    let hi: u64 = 2
+    while hi < MOST && bytes_of(render(r, hi, entry)) <= bytes { lo = hi; hi *= 2 }
+    while hi - lo > 1 + lo / 32 {
+        let mid = lo + (hi - lo) / 2
+        if bytes_of(render(r, mid, entry)) <= bytes { lo = mid } else { hi = mid }
+    }
+    lo
+}

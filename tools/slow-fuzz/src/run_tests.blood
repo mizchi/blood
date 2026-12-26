@@ -1,0 +1,100 @@
+/// The whole search against a stand-in compiler whose slow spot is known.
+namespace slow_fuzz
+
+/// Answers like `blood --self-profile-json`, with times worked out from `lib.blood` instead of
+/// measured: linear in its size, plus one step for each `defer` paired with each early return.
+/// A program that derives JSON crashes it, and one with 40 or more `while` loops is refused.
+priv const COMPILER: str = """
+#!/bin/sh
+size=$$(wc -c < lib.blood)
+defers=$$(grep -c 'defer {' lib.blood)
+returns=$$(grep -c 'return x' lib.blood)
+if grep -q 'std.Json' lib.blood; then echo 'trap: out of bounds'; exit 134; fi
+if [ "$$(grep -c 'while k' lib.blood)" -ge 40 ]; then echo '[check] rejected nesting: too many'; exit 1; fi
+own=$$((defers * returns * 2000))
+total=$$((100000000 + size * 1000 + own))
+echo '{"profile":1,"wall_ns":'$$total',"stages":[{"stage":"check","total_ns":'$$total'}],"slowest":[{"stage":"check","name":"access","ns":'$$own'}],"peak_rss_bytes":1048576}' >&2
+"""
+
+/// Writes the stand-in to `root` and describes how to run it.
+priv fn bench_in(root: str) -> Bench needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, "blood")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, COMPILER.trim())?
+    Bench { blood: path, op: .Check, work: std.path.join(root, WORK_DIR), width: 4, timeout_s: 10, memory_gib: 4 }
+}
+
+priv const SIZES: [u64; 2] = [16_384, 65_536]
+
+test "a slow pair is found among other parts and nothing else is kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("slow-fuzz")?
+        defer { let _ = try dir.close() }
+        let b = bench_in(dir.path())?
+        let inner: Vec<Node> = [
+            Node { part: .If, times: .Once, inner: [Node.of(.Return, .Many)] }
+            Node.of(.Let, .Many)
+            Node.of(.Defer, .Many)
+        ]
+        let noisy = Recipe { items: [Node.of(.Fields, .Many), Node { part: .Chain, times: .Many, inner }] }
+        let p = probe_all(b, [noisy], SIZES, 1)?[0].clone()
+        assert p.verdict() is .Slow { .. }
+        let least = shrink(b, p, SIZES)?
+        assert least.recipe.key() == ["Defer*", "Return*"]
+        let whole = curve(b, least.recipe, 131_072)?
+        assert whole.growth() is .Some(.Slow { power, stage }) && power > 1.9 && power < 2.1 && stage == "check/access"
+    }
+}
+
+test "crashes and limits are told apart from slow programs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("slow-fuzz")?
+        defer { let _ = try dir.close() }
+        let b = bench_in(dir.path())?
+        let ps = probe_all(b, [Recipe.of(.FieldsJson, .Many), Recipe.of(.While, .Many), Recipe.of(.Let, .Many)], SIZES, 1)?
+        assert ps[0].verdict() is .Crashed(why) && why.contains("out of bounds")
+        assert ps[1].verdict() is .Limit("nesting")
+        assert ps[2].verdict() is .Fine
+    }
+}
+
+test "an edit is timed after an unedited check, and an accepted type error is a crash" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("slow-fuzz")?
+        defer { let _ = try dir.close() }
+        let b = bench_in(dir.path())?
+        let task = Task { recipe: Recipe.of(.Let, .Many), n: 9 }
+        let plain = time_all(b, [task.clone()])?
+        // The stand-in takes a microsecond per byte of `lib.blood`, so the edit shows in its time.
+        for op in [Op.Body, Op.Const, Op.Add] {
+            let .Some(c) = op.change() else { assert false; return }
+            let edited = time_all(Bench { op, ..b.clone() }, [task.clone()])?
+            assert edited[0].ending is .Done && edited[0].us + c.0.len == plain[0].us + c.1.len
+        }
+        // The smallest program is timed for each of them, bar the one that did not end as it should.
+        assert [f.op for f in floors(b)?] == [Op.Check, Op.Body, Op.Const, Op.Add, Op.Build]
+        // The stand-in checks no types, so it lets the wrong body pass.
+        assert time_all(Bench { op: .Error, ..b.clone() }, [task])?[0].ending is .Crashed(_)
+    }
+}
+
+test "a finding is saved as a package that can be replayed, and only its own directories are replaced" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("slow-fuzz")?
+        defer { let _ = try dir.close() }
+        let b = bench_in(dir.path())?
+        let out = dir.join("out")?
+        let words: Vec<str> = ["--blood", b.blood.clone(), "--out", out.clone(), "--time", "1", "--json"]
+        // Deriving JSON is among the first parts a search tries.
+        assert run(cli.parse<Cli>(words)?)? == 1
+        let recipe = std.path.join(out, "check-1/recipe.json")
+        let again: Vec<str> = ["--blood", b.blood.clone(), "--out", out.clone(), "--replay", recipe.clone(), "--json"]
+        assert std.sys.Fs.exists(std.path.join(out, "check-1/lib.blood"))?
+        assert run(cli.parse<Cli>(again)?)? == 1
+        std.sys.Fs.write(recipe, [])?
+        let parsed = cli.parse<Cli>(again)?
+        let said = try { let _ = run(parsed)?; "" } catch { Fault { message } => message, e => fail e }
+        assert said == "$recipe is not a recipe"
+    }
+}

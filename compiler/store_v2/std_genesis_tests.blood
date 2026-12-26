@@ -1737,6 +1737,61 @@ test "backing_genesis_delta verifies gen>=1 clean, reopened, dirty, and gen>=2 s
     }
 }
 
+test "backing_genesis_rows lists what a branch holds beside an untouched library and refuses once a library row moved" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let (key, base) = genesis_fixture()?
+            let cuts = Cuts {}
+            initialize("/app-bgr", 7, "main", mut cuts)?
+            let s = recover_tip("/app-bgr")?
+            assert s.backing_genesis_rows(key, 29, "/cache") is .None
+            let target = blood_core.DefId { hi: 29, lo: 1 }
+            let g = open_fixture(key, 29)?
+            let sealed = g.catalog()
+            let app = k2_create(0, "main", [1u8], [.Bound(target)])
+            let .Ok(_) = s.prepare_genesis(move g, [app])? else { fail damaged() }
+            // Generation 0 mounts the library itself; it holds none yet.
+            assert s.backing_genesis_rows(key, 29, "/cache") is .None
+            s.publish(mut cuts)?
+
+            let back = recover_tip("/app-bgr")?
+            let mine = blood_core.DefId { hi: 7, lo: 1 }
+            let .Some((catalog, rows)) = back.backing_genesis_rows(key, 29, "/cache") else { fail damaged() }
+            assert catalog == sealed && [r.id for r in rows] == [mine]
+            let all = back.admit_catalog()?
+            assert rows == [r.clone() for r in all if r.id.hi != 29]
+            assert_swap_table_refused(mut back, back.current().id(), b"rows never authorize a table")
+
+            // Wrong key, writer or root, exactly as `backing_genesis_delta`.
+            assert back.backing_genesis_rows(blood_core.ContentDigest.zero(), 29, "/cache") is .None
+            assert back.backing_genesis_rows(key, 30, "/cache") is .None
+            assert back.backing_genesis_rows(key, 29, "/missing") is .None
+            assert back.backing_genesis_rows(key, 29, "") is .None
+
+            // The branch's own rows move freely, published or only prepared.
+            let more = k2_create(1, "more", [2u8], [.Bound(target)])
+            let .Ok(tip) = back.prepare(back.current(), [k2_update(mine, b"new"), more])? else { fail damaged() }
+            let .Some((_, two)) = back.backing_genesis_rows(key, 29, "/cache") else { fail damaged() }
+            assert two.len() == 2
+            back.publish(mut cuts)?
+
+            // A changed, renamed or dropped library row, each from the same published branch.
+            let rows3 = back.admit_catalog()?
+            let held = for r in rows3 { if r.id == target { break r.name.clone() } } else { fail damaged() }
+            let moved: Vec<blood_core.EditOp> = [
+                k2_update(target, b"changed")
+                .RenameDef { id: target, name: blood_core.DefName { label: "renamed", ..held.clone() } }
+            ]
+            for op in moved {
+                let probe = recover_tip("/app-bgr")?
+                assert probe.current() == tip && probe.backing_genesis_rows(key, 29, "/cache") is .Some(_)
+                let .Ok(_) = probe.prepare(tip, [op.clone()])? else { fail damaged() }
+                assert probe.backing_genesis_rows(key, 29, "/cache") is .None
+            }
+        }
+    }
+}
+
 test "gen 0 prepare_genesis and prepare clear swap_table authorization on checkout" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {

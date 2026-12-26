@@ -1,0 +1,53 @@
+/// Reads the zero-context diff of `git diff --unified=0`, to mutate only the lines a change touched.
+namespace blood_mutate
+
+/// The added or rewritten lines of one file, as one-based inclusive ranges.
+@derive(std.Eq, std.Show)
+pub struct ChangedFile {
+    pub file: str
+    pub ranges: Vec<(u64, u64)>
+}
+
+/// `START[,COUNT]` at byte `at`: the two numbers, `COUNT` being 1 when left out.
+priv fn span_at(line: str, at: u64) -> Option<(u64, u64)> {
+    let i: u64 = at
+    let start = std.bytes.parse_u64(line, 10, mut i) catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+    if i >= line.len() || line.byte(i) != ',' { return .Some((start, 1)) }
+    i += 1
+    let count = std.bytes.parse_u64(line, 10, mut i) catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+    .Some((start, count))
+}
+
+/// The files `diff` adds lines to, in its order. Expects `b/` before each new path.
+pub fn changed_files(diff: str) -> Vec<ChangedFile> {
+    let out: Vec<ChangedFile> = []
+    // Lines of the current hunk still to come: an added line may itself look like a header.
+    let body: u64 = 0
+    // Whether the current file still exists, so `out`'s last entry is the one hunks belong to.
+    let live = false
+    for line in diff.lines() {
+        if body > 0 {
+            if line.starts_with("+") || line.starts_with("-") { body -= 1 }
+            continue
+        }
+        if line.starts_with("+++ ") {
+            live = line.starts_with("+++ b/")
+            if live { out.push(ChangedFile { file: line["+++ b/".len()..line.len()].clone(), ranges: [] }) }
+        } else if line.starts_with("@@ -") {
+            let plus = std.text.find(line, " +") catch { NotFound => continue }
+            let (_, removed) = span_at(line, "@@ -".len()) ?? continue
+            let (start, added) = span_at(line, plus + 2) ?? continue
+            body = removed + added
+            if live && added > 0 {
+                let last = out.len() - 1
+                out[last].ranges.push((start, start + added - 1))
+            }
+        }
+    }
+    out
+}
+
+/// Whether line `n` is one the diff added or rewrote.
+pub fn ChangedFile.has_line(c: ChangedFile, n: u64) -> bool {
+    c.ranges.any { r => r.0 <= n && n <= r.1 }
+}

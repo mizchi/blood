@@ -1182,12 +1182,12 @@ test "a body edit adds a private sibling, a qualified call and a new dot member 
         if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1" { assert edit.files is .None }
 
         // Both files changed, with exactly the same set of public keys and total
-        // count. Moving an owner still requires full admission.
+        // count. Moving an owner re-binds every local file, still without loading std.
         ing_put_text(mut disk, "$root/rows.blood", "namespace app; $other $helper")?
         ing_put_text(mut disk, "$root/use.blood", "$call $rows")?
         let moved = query_std(mut disk, "$dir/sysroot", image)?
         assert qv2_run(inv, root, mut moved, id, mut off)?.code == 0
-        assert moved.files is .Some
+        if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1" { assert moved.files is .None }
     }
 }
 

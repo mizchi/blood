@@ -1,0 +1,104 @@
+/// Reads the report of `blood test --json` and decides what it says about one mutant. Pure.
+namespace blood_mutate
+
+/// What the tests said about a mutant.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum Outcome {
+    /// A test failed or crashed: the tests notice this change.
+    Killed
+    /// A test ran past its limit, as when a change makes a loop endless. Counts as noticed.
+    TimedOut
+    /// Tests ran the changed code and all of them passed.
+    Survived
+    /// No selected test reaches the changed code.
+    Unreached
+    /// The compiler refused the change, so there was nothing to test.
+    Rejected
+}
+
+/// An outcome and what stands behind it: the tests that noticed the change (`Killed`, `TimedOut`),
+/// the tests that ran it and passed (`Survived`), or the compiler's reason (`Rejected`).
+@derive(std.Eq)
+pub struct Verdict {
+    pub outcome: Outcome
+    pub tests: Vec<str> = []
+    pub detail: str = ""
+}
+
+// The parts of the report this tool reads; the decoder skips every other key.
+@derive(std.Json)
+priv struct ObservationRow { priv stop: str = "" }
+
+@derive(std.Json)
+priv struct ChoiceRow {
+    priv name: str = ""
+    /// A digest of everything the test depends on: it changes exactly when a change reaches the test.
+    priv cone: str = ""
+    priv refusal: str = ""
+    priv observation: Option<ObservationRow> = .None
+}
+
+@derive(std.Json)
+priv struct NoticeRow { priv why: str = "" }
+
+/// One `blood test --json` run.
+@derive(std.Json)
+pub struct TestReport {
+    priv choices: Vec<ChoiceRow> = []
+    priv refusals: Vec<NoticeRow> = []
+}
+
+/// The unchanged workspace's run: which tests were selected, and each one's cone.
+pub struct Baseline { priv cones: Map<str, str> }
+
+pub fn TestReport.parse(text: str) -> TestReport fails { std.json.Bad } { std.json.decode<TestReport>(text)? }
+
+/// How a test ended, `""` when it never ran.
+priv fn stop_of(c: ChoiceRow) -> str {
+    match c.observation { .Some(o) => o.stop.clone(), .None => "" }
+}
+
+/// The first line of `text`.
+priv fn first_line(text: str) -> str {
+    let end = std.text.find(text, "\n") catch { NotFound => text.len() }
+    text[0..end].clone()
+}
+
+/// Whether the run found no test to select, which `blood test` reports as a refusal.
+priv fn TestReport.selected_none(r: TestReport) -> bool {
+    r.choices.len() == 0 && r.refusals.len() == 1 && r.refusals[0].why.starts_with("no matching tests")
+}
+
+/// The baseline of a clean run, or why the run cannot serve as one. A run that selected no test is
+/// a baseline with no tests, so every mutant under it is `Unreached`.
+pub fn TestReport.baseline(r: TestReport) -> Result<Baseline, str> {
+    if r.selected_none() { return .Ok(Baseline { cones: Map.new() }) }
+    if r.refusals.len() > 0 { return .Err(r.refusals[0].why.clone()) }
+    let cones: Map<str, str> = Map.new()
+    for c in r.choices {
+        let stop = stop_of(c)
+        if stop != "Complete" { return .Err("${c.name}: ${if stop.is_empty() { first_line(c.refusal) } else { stop }}") }
+        cones.insert(c.name.clone(), c.cone.clone())
+    }
+    .Ok(Baseline { cones })
+}
+
+pub fn Baseline.test_count(b: Baseline) -> u64 { b.cones.len() }
+
+/// What `r`, the run with a mutant in place, says about that mutant.
+pub fn TestReport.judge(r: TestReport, base: Baseline) -> Verdict {
+    if r.selected_none() { return Verdict { outcome: .Unreached } }
+    let killed = [c.name.clone() for c in r.choices if stop_of(c) == "Failed" || stop_of(c) == "Crash"]
+    if killed.len() > 0 { return Verdict { outcome: .Killed, tests: killed } }
+    let late = [c.name.clone() for c in r.choices if stop_of(c) == "Timeout"]
+    if late.len() > 0 { return Verdict { outcome: .TimedOut, tests: late } }
+    if r.refusals.len() > 0 { return Verdict { outcome: .Rejected, detail: first_line(r.refusals[0].why) } }
+    for c in r.choices {
+        if stop_of(c) != "Complete" {
+            return Verdict { outcome: .Rejected, detail: if c.refusal.is_empty() { stop_of(c) } else { first_line(c.refusal) } }
+        }
+    }
+    let saw = [c.name.clone() for c in r.choices if !(base.cones.get_view(c.name) is .Some(was) && was == c.cone)]
+    if saw.len() == 0 { return Verdict { outcome: .Unreached } }
+    Verdict { outcome: .Survived, tests: saw }
+}

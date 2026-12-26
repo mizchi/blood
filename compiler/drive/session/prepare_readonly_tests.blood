@@ -486,7 +486,7 @@ test "K2 bench with mounted std skips std roots, attaches std proofs, and never 
             .Err(err) => { assert err.text == ""; assert false; return }
         }
         assert staged_disc.cs.is_clean()
-        assert staged_disc.sites.library.catalog is .None
+        assert !staged_disc.sites.library.mounts()
         assert staged_disc.request.scope is .Default(staged_skip) && staged_skip == ["std"]
         assert staged_disc.request.proofs is .Some(_)
         assert staged_disc.cs.result.stats.std_prefix > 0
@@ -501,7 +501,7 @@ test "K2 bench with mounted std skips std roots, attaches std proofs, and never 
             .Err(err) => { assert err.text == ""; assert false; return }
         }
         assert staged_built.cs.is_clean()
-        assert staged_built.sites.library.catalog is .None
+        assert !staged_built.sites.library.mounts()
         assert staged_built.request.scope is .Roots(_)
         assert staged_built.request.proofs is .Some(_)
         assert staged_built.cs.result.stats.std_prefix > 0
@@ -527,7 +527,7 @@ test "K2 bench with mounted std skips std roots, attaches std proofs, and never 
         }
         assert frozen_lib.frozen
         assert frozen_disc.cs.is_clean()
-        assert frozen_disc.sites.library.catalog is .None
+        assert !frozen_disc.sites.library.mounts()
         assert frozen_disc.request.proofs is .None
         match frozen_disc.request.scope {
             .Default(frozen_skip) => assert frozen_skip == ["std"]

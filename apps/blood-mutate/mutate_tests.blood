@@ -1,0 +1,234 @@
+/// What gets mutated, how a test report is judged, and which lines a diff selects.
+namespace blood_mutate
+
+/// Every mutant of `text`, one `original>replacement` per entry.
+priv fn changes_in(text: str) -> Vec<str> { ["${m.original}>${m.replacement}" for m in mutants("a.blood", text)] }
+
+test "each binary operator is swapped with its neighbour" {
+    assert changes_in("a == b") == ["==>!="]
+    assert changes_in("a != b") == ["!=>=="]
+    assert changes_in("a < b") == ["<><="]
+    assert changes_in("a <= b") == ["<=><"]
+    assert changes_in("a > b") == [">>>="]
+    assert changes_in("a >= b") == [">=>>"]
+    assert changes_in("a && b") == ["&&>||"]
+    assert changes_in("a || b") == ["||>&&"]
+    assert changes_in("a + b") == ["+>-"]
+    assert changes_in("a - b") == ["->+"]
+    assert changes_in("a * b") == ["*>/"]
+    assert changes_in("a / b") == ["/>*"]
+    assert changes_in("a % b") == ["%>*"]
+    assert changes_in("a += b") == ["+=>-="]
+    assert changes_in("a -= b") == ["-=>+="]
+    assert changes_in("a & b") == ["&>|"]
+    assert changes_in("a | b") == ["|>&"]
+    assert changes_in("a << b") == ["<<>>>"]
+    assert changes_in("a >> b") == [">>><<"]
+}
+
+test "an operator at the end of a line still counts" {
+    assert changes_in("let ok = a &&\n    b") == ["&&>||"]
+}
+
+test "types, arrows, signs and patterns are not operators" {
+    assert changes_in("let v: Vec<Map<str, u8>> = make") == []
+    assert changes_in("xs.map({ x => -x })") == ["xs.map({ x => -x })>()"]
+    assert changes_in("fn f(a: A) -> B {") == []
+    assert changes_in(".Left | .Right => go") == []
+    assert changes_in("'a' | 'b' => go") == []
+    assert changes_in("\"a\" | \"b\" => go") == []
+}
+
+test "strings and comments are left alone" {
+    assert changes_in("let s = \"a + b\" // true && false") == []
+    assert changes_in("let s = \"\"\"\na + b\n\"\"\"\nlet t = a + b") == ["+>-"]
+}
+
+test "booleans flip and a negation is dropped" {
+    assert changes_in("let a = true") == ["true>false"]
+    assert changes_in("let a = false") == ["false>true"]
+    assert changes_in("let a = !b") == ["!>"]
+    assert mutants("a.blood", "let a = !b")[0].describe() == "remove `!`"
+}
+
+test "integers step by one and keep their suffix" {
+    assert next_integer("0") == .Some("1")
+    assert next_integer("1") == .Some("0")
+    assert next_integer("2") == .Some("3")
+    assert next_integer("9") == .Some("10")
+    assert next_integer("65_535u32") == .Some("65536u32")
+    assert next_integer("7i64") == .Some("8i64")
+    assert next_integer("18446744073709551614") == .Some("18446744073709551615")
+    assert next_integer("18446744073709551615") is .None
+    assert next_integer("18446744073709551616") is .None
+    assert next_integer("99999999999999999999999") is .None
+    assert next_integer("1.5") is .None
+    assert next_integer("0x1F") is .None
+    assert next_integer("2f64") is .None
+    assert next_integer("") is .None
+}
+
+test "a field number and an array length are not values" {
+    assert changes_in("let a = pair.0") == []
+    assert changes_in("let a: [u8; 32] = zeros") == []
+    assert changes_in("let a = go(4) + b") == ["4>5", "+>-"]
+    assert changes_in("for i in 0..n {") == ["0>1"]
+    assert changes_in("let a = xs[..3]") == ["3>4"]
+    assert changes_in("let a = xs[3]") == ["3>4"]
+}
+
+test "a condition with no operator of its own is negated" {
+    assert changes_in("if ready(x) {") == ["ready(x)>!(ready(x))"]
+    assert changes_in("while more {") == ["more>!(more)"]
+    assert changes_in("if at.end() { return }") == ["at.end()>!(at.end())"]
+    assert changes_in("} else if xs.any({ x => x.ok }) {") == ["xs.any({ x => x.ok })>!(xs.any({ x => x.ok }))"]
+    assert changes_in("if at(3) {") == ["at(3)>!(at(3))", "3>4"]
+}
+
+test "a condition with a sharper mutant, a binding or no body on its line is not negated" {
+    assert changes_in("if a < b {") == ["<><="]
+    assert changes_in("if !done {") == ["!>"]
+    assert changes_in("if x is .Some(v) {") == []
+    assert changes_in("if ready(x)") == []
+    assert changes_in("if ready(x) { a < b }") == ["ready(x)>!(ready(x))", "<><="]
+}
+
+test "a call made for its effect is removed" {
+    assert changes_in("    out.push(x)") == ["out.push(x)>()"]
+    assert changes_in("save(mut out)? // keep") == ["save(mut out)?>()"]
+    assert changes_in("out.clear()") == ["out.clear()>()"]
+    assert changes_in("a.b(f(x), [y]).c()") == ["a.b(f(x), [y]).c()>()"]
+    assert mutants("a.blood", "out.push(x)")[0].describe() == "remove the call `out.push(x)`"
+}
+
+test "a line that is not one whole call is not removed" {
+    for line in ["return f(x)", "let a = f(x)", "f(x),", "a = f(x)", "Some(x)", "f(x) catch { E => y }", "(x)", "f(", ") g(x)", "fail Bad(x)", "f"] {
+        assert changes_in(line) == []
+    }
+}
+
+test "tests, attributes and checks are not code under test" {
+    assert changes_in("@budget(max_steps: 5)") == []
+    assert changes_in("assert a < b") == []
+    assert changes_in("fn f(a: u64) -> u64 requires a > 0 {") == []
+    assert changes_in("ensures { r => r > 0 }") == []
+    assert changes_in("test \"one\" { assert f(1) }\nlet a = b + c") == ["+>-"]
+    assert changes_in("test \"many\" {\n    if a < b { go(1) }\n    let c = 2\n}\nlet a = b + c") == ["+>-"]
+}
+
+test "a row of a number table is left alone" {
+    assert changes_in("0,0,1, // 0x00") == []
+    assert changes_in("[2, 3],") == []
+    assert changes_in("7") == ["7>8"]
+    assert changes_in("let a = [2, 3]") == ["2>3", "3>4"]
+    assert changes_in("(2, x)") == ["2>3"]
+}
+
+test "a mutant knows its place and changes only that" {
+    let text = "let a = b\nlet c = d + 1\n"
+    let all = mutants("src/a.blood", text)
+    assert all.len() == 2
+    assert all[0].file == "src/a.blood" && all[0].line == 2 && all[0].column == 11 && all[0].at == 20
+    assert all[0].apply(text) == "let a = b\nlet c = d - 1\n"
+    assert all[1].apply(text) == "let a = b\nlet c = d + 0\n"
+    assert all[0].describe() == "replace `+` with `-`"
+}
+
+test "only sources under test are subjects" {
+    for path in ["a.blood", "src/a.blood", "contests/a.blood"] { assert is_subject(path) }
+    for path in ["a_tests.blood", "a_test.blood", "a_spec.blood", "x/tests.blood", "tests/a.blood", "x/tests/a.blood", "package.blood", "workspace.blood", "a.md"] {
+        assert !is_subject(path)
+    }
+}
+
+test "a sample has the size asked for and spans the code" {
+    let text = "a + b\n"
+    let long = ""
+    for _ in 0..10 { long.push(text) }
+    let lines = [m.line for m in sample(mutants("a.blood", long), 3)]
+    assert lines == [1, 5, 8]
+    assert sample(mutants("a.blood", long), 10).len() == 10
+    assert sample(mutants("a.blood", long), 99).len() == 10
+    assert [m.line for m in sample(mutants("a.blood", long), 1)] == [1]
+}
+
+// ---- Verdicts -------------------------------------------------------------------------------
+
+/// One selected test of a report: its name, cone and how it stopped.
+priv fn choice(name: str, cone: str, stop: str) -> str {
+    "{\"name\":\"$name\",\"cone\":\"$cone\",\"extra\":[1],\"refusal\":\"\",\"observation\":{\"engine\":\"native\",\"stop\":\"$stop\"}}"
+}
+
+priv fn report_of(choices: [str], refusals: str) -> TestReport fails { std.json.Bad } {
+    TestReport.parse("{\"route\":\"query-v2\",\"choices\":[${std.text.join(choices.to_vec(), ",")}],\"refusals\":[$refusals]}")?
+}
+
+priv fn two_tests() -> Baseline needs { std.test.Asserts } fails { std.json.Bad } {
+    let made = report_of([choice("m.a", "c1", "Complete"), choice("m.b", "c2", "Complete")], "")?.baseline()
+    assert made is .Ok(_)
+    match made { .Ok(b) => b, .Err(_) => Baseline { cones: Map.new() } }
+}
+
+test "a failing or crashing test kills the mutant" {
+    let base = two_tests()?
+    assert base.test_count() == 2
+    for stop in ["Failed", "Crash"] {
+        let v = report_of([choice("m.a", "c1", "Complete"), choice("m.b", "x", stop)], "")?.judge(base)
+        assert v == Verdict { outcome: .Killed, tests: ["m.b"] }
+    }
+}
+
+test "a test past its limit counts as noticed" {
+    let v = report_of([choice("m.a", "x", "Timeout")], "")?.judge(two_tests()?)
+    assert v == Verdict { outcome: .TimedOut, tests: ["m.a"] }
+}
+
+test "a survivor names only the tests that ran the change" {
+    let v = report_of([choice("m.a", "c1", "Complete"), choice("m.b", "x", "Complete")], "")?.judge(two_tests()?)
+    assert v == Verdict { outcome: .Survived, tests: ["m.b"] }
+}
+
+test "a mutant no cone changes for is unreached" {
+    let v = report_of([choice("m.a", "c1", "Complete"), choice("m.b", "c2", "Complete")], "")?.judge(two_tests()?)
+    assert v.outcome is .Unreached
+}
+
+test "a refused mutant is rejected with the compiler's first line" {
+    let base = two_tests()?
+    let whole = report_of([], "{\"name\":\"m.f\",\"why\":\"[check] rejected type_mismatch\\n --> a\"}")?.judge(base)
+    assert whole == Verdict { outcome: .Rejected, detail: "[check] rejected type_mismatch" }
+    let one = report_of(["{\"name\":\"m.a\",\"cone\":\"\",\"refusal\":\"[check] no\\nmore\",\"observation\":null}"], "")?.judge(base)
+    assert one == Verdict { outcome: .Rejected, detail: "[check] no" }
+    assert report_of([choice("m.a", "x", "Gap")], "")?.judge(base) == Verdict { outcome: .Rejected, detail: "Gap" }
+}
+
+test "a baseline needs every test to pass" {
+    assert report_of([choice("m.a", "c1", "Failed")], "")?.baseline() is .Err(why) && why == "m.a: Failed"
+    assert report_of(["{\"name\":\"m.a\",\"refusal\":\"no VM\\nmore\"}"], "")?.baseline() is .Err(why) && why == "m.a: no VM"
+    assert report_of([], "{\"why\":\"[load] rejected\"}")?.baseline() is .Err(why) && why == "[load] rejected"
+}
+
+test "a file no test reaches is a baseline without tests" {
+    assert report_of([], "{\"why\":\"no matching tests\"}")?.baseline() is .Ok(b) && b.test_count() == 0
+}
+
+// ---- Diffs ----------------------------------------------------------------------------------
+
+test "a diff selects the lines it added" {
+    let diff = "diff --git a/x.blood b/x.blood\n--- a/x.blood\n+++ b/x.blood\n@@ -3 +3,2 @@ fn f\n-old\n+new\n+er\n@@ -9,2 +10,0 @@\n-gone\n-too\n@@ -20,0 +19 @@\n+one\n"
+    let files = changed_files(diff)
+    assert files == [ChangedFile { file: "x.blood", ranges: [(3, 4), (19, 19)] }]
+    assert [n for n in 1..=20 if files[0].has_line(n)] == [3, 4, 19]
+}
+
+test "added text that looks like a header is still text" {
+    let diff = "--- a/x.blood\n+++ b/x.blood\n@@ -1 +1,2 @@\n--- a/fake\n+++ b/fake.blood\n+@@ -1 +1 @@\n--- a/y.blood\n+++ b/y.blood\n@@ -0,0 +1 @@\n+z\n"
+    assert changed_files(diff) == [
+        ChangedFile { file: "x.blood", ranges: [(1, 2)] },
+        ChangedFile { file: "y.blood", ranges: [(1, 1)] },
+    ]
+}
+
+test "a deleted file selects nothing" {
+    assert changed_files("--- a/x.blood\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n") == []
+}

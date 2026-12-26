@@ -1,0 +1,172 @@
+/// Recipes, their source, and how timings are read.
+namespace slow_fuzz
+
+priv fn text_of(r: Recipe, n: u64) -> str { let files = render(r, n, false); files[files.len() - 1].text.clone() }
+
+/// `Alone { inner.. }`.
+priv fn body(move inner: Vec<Node>) -> Recipe { Recipe { items: [Node { part: .Alone, times: .Once, inner }] } }
+
+test "every part is listed once and repeating it adds source" {
+    let names: Set<str> = Set.new()
+    for p in all_parts() { assert names.insert(p.word()) }
+    for r in single_parts() {
+        let small = bytes_of(render(r, 2, false))
+        assert bytes_of(render(r, 40, false)) > small + 38
+    }
+}
+
+test "a recipe renders the same text every time" {
+    let rng = std.rand.seeded(7)
+    for _ in 0..50 {
+        let r = random_recipe(mut rng)
+        assert render(r, 5, true) == render(r, 5, true)
+        assert r.has_growth()
+    }
+}
+
+test "every edit changes one place, whatever the program" {
+    for r in single_parts() {
+        let text = text_of(r, 80)
+        let edits = [c for op in ALL_OPS if op.change() is .Some(c)]
+        assert edits.len() == 4 && edits.all({ c => text.split(c.0).len() == 2 && c.0 != c.1 })
+    }
+}
+
+test "time spent in a stage inside another is counted once" {
+    let row = "{\"profile\":1,\"wall_ns\":700000,\"peak_rss_bytes\":0,\"stages\":[{\"stage\":\"stage\",\"total_ns\":600000},{\"stage\":\"fallback_full_stage\",\"total_ns\":350000}]}"
+    let s = sample_of(1, 1, output(0, row))
+    assert s.stages == [Stage { name: "stage", us: 250 }, Stage { name: "fallback_full_stage", us: 350 }]
+}
+
+test "an edit that costs more than a check from an empty store is pointed out" {
+    let r = Report { op: .Check, floors: [Floor { op: .Check, ms: 190, stage: "stage" }, Floor { op: .Body, ms: 12, stage: "stage" }, Floor { op: .Add, ms: 700, stage: "stage/full" }] }
+    let lines = r.text().lines()
+    assert lines[1] == "smallest program, body: 12 ms, mostly in `stage`"
+    assert lines[2] == "smallest program, add: 700 ms, mostly in `stage/full`, slower than a check from an empty store"
+}
+
+test "copies get names of their own and late uses come last" {
+    let text = text_of(body([Node.of(.OwnedUsed, .Many), Node.of(.Return, .Once)]), 2)
+    let tail = text[text.find("pub fn f")?..text.len()].clone()
+    assert tail == "pub fn f1_0(x: u64) -> u64 {\n    let acc: u64 = x\n    let v2: Vec<u64> = [acc]\n    let v3: Vec<u64> = [acc]\n    if acc == 4 { return x }\n    acc = acc ^ v2.len()\n    acc = acc ^ v3.len()\n    acc\n}\n"
+}
+
+test "a deep holder nests and a repeated one does not" {
+    let deep = text_of(body([Node { part: .Block, times: .Deep, inner: [Node.of(.Call, .Once)] }]), 3)
+    assert deep.contains("            {\n                acc = step(acc)\n            }\n        }\n    }\n    acc\n")
+    let flat = text_of(body([Node { part: .Block, times: .Many, inner: [Node.of(.Call, .Once)] }]), 2)
+    assert flat.contains("    {\n        acc = step(acc)\n    }\n    {\n        acc = step(acc)\n    }\n")
+}
+
+test "functions call each other as their kind says" {
+    let ring = text_of(Recipe.of(.Ring, .Many), 3)
+    assert ring.contains("acc ^ f1_1(acc)") && ring.contains("acc ^ f1_2(acc)") && ring.contains("acc ^ f1_0(acc)")
+    let chain = text_of(Recipe.of(.Chain, .Many), 3)
+    assert chain.contains("acc ^ f1_1(acc)") && !chain.contains("acc ^ f1_2(acc)")
+}
+
+test "a program to build has an entry that reaches every function through small groups" {
+    let files = render(Recipe.of(.Alone, .Many), 70, true)
+    let text = files[files.len() - 1].text.clone()
+    assert text.contains("pub fn main() -> u8")
+    for k in 0..70 { assert text.contains("acc ^ f1_$k(acc)") }
+    assert text.split("pub fn go").len() == 5
+}
+
+test "the size search stays within the bytes it is given" {
+    for r in [Recipe.of(.Let, .Many), Recipe.of(.If, .Deep), body([Node { part: .If, times: .Many, inner: [Node.of(.Let, .Many)] }])] {
+        let n = size_for(r, 20_000, false)
+        assert bytes_of(render(r, n, false)) <= 20_000
+        assert bytes_of(render(r, n + n / 16 + 2, false)) > 20_000
+    }
+}
+
+test "a recipe repeats a known one when it has all its parts" {
+    let known = body([Node.of(.Owned, .Many), Node.of(.Return, .Many)])
+    assert known.key() == ["Owned*", "Return*"]
+    assert body([Node.of(.Return, .Many), Node.of(.Let, .Once), Node.of(.Owned, .Many)]).repeats(known)
+    assert !body([Node.of(.Return, .Many), Node.of(.Owned, .Once)]).repeats(known)
+    assert !body([Node.of(.Return, .Many)]).repeats(known)
+}
+
+test "simpler recipes are smaller, distinct and still grow" {
+    let r = body([Node.of(.Owned, .Many), Node { part: .If, times: .Deep, inner: [Node.of(.Return, .Many)] }])
+    let steps = [std.text.show(one) for one in r.simpler()]
+    assert steps.contains("Alone { Owned*n }")
+    assert steps.contains("Alone { If^n { Return*n } }")
+    assert steps.contains("Alone { Owned*n Return*n }")
+    assert steps.contains("Alone { Owned*n If*n { Return*n } }")
+    for one in r.simpler() { assert one != r && one.has_growth() }
+    assert Recipe.of(.Let, .Many).simpler().is_empty()
+}
+
+test "a recipe survives JSON" {
+    let r = body([Node { part: .If, times: .Deep, inner: [Node.of(.Return, .Many)] }])
+    assert std.json.decode<Recipe>(std.json.encode(r))? == r
+}
+
+priv fn output(code: u8, err: str) -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "ok: check\n", stderr: err.clone(), elapsed_ms: 900 }
+}
+
+test "a profile becomes stages that do not overlap" {
+    let s = sample_of(3, 400, output(0, "{\"profile\":1,\"mode\":\"on\",\"wall_ns\":9000000,\"stages\":[{\"stage\":\"check\",\"calls\":1,\"total_ns\":7000000},{\"stage\":\"read\",\"total_ns\":1000000}],\"slowest\":[{\"stage\":\"check\",\"name\":\"query wave\",\"ns\":7000000},{\"stage\":\"check\",\"name\":\"access\",\"ns\":5000000}],\"peak_rss_bytes\":2048,\"alloc\":{\"total_allocs\":12}}\n"))
+    assert s.ending is .Done && s.us == 9000 && s.peak_kib == 2 && s.allocs == 12
+    assert s.stages == [Stage { name: "check/access", us: 5000 }, Stage { name: "check/other", us: 2000 }, Stage { name: "read", us: 1000 }]
+}
+
+test "a run without a profile is timed from outside, and its ending is told apart" {
+    assert sample_of(1, 1, output(0, "")).us == 900_000
+    assert sample_of(1, 1, output(1, "[check] rejected type_mismatch: expected")).ending == .Refused("type_mismatch")
+    assert sample_of(1, 1, output(1, "thread panicked")).ending is .Crashed(_)
+    assert sample_of(1, 1, output(101, "blood trap: arena_out_of_memory in f at a.blood:3\nbacktrace:")).ending == .OutOfMemory("blood trap: arena_out_of_memory in f at a.blood:3")
+    assert sample_of(1, 1, output(134, "[check] rejected type_mismatch: expected")).ending is .Crashed(_)
+    assert sample_of(1, 1, std.sys.Output { timed_out: true, ..output(0, "") }).ending is .TimedOut
+}
+
+test "refusal codes are found in each form the compiler prints" {
+    assert refusal_code("[load] rejected syntax_error: `self`") == "syntax_error"
+    assert refusal_code("[check] unsupported construct: field_default: a field") == "field_default"
+    assert refusal_code("[lower] unsupported ownership: x") == "ownership"
+    assert refusal_code("all fine") == ""
+}
+
+/// A probe with these sizes and milliseconds, all of the time in `check/access`.
+priv fn probe(rows: [(u64, u64)]) -> Probe {
+    Probe { recipe: Recipe.of(.Let, .Many), samples: [Sample { n: r.0, bytes: r.0, ending: .Done, us: r.1 * 1000, stages: [Stage { name: "check/access", us: r.1 * 1000 }] } for r in rows] }
+}
+
+test "growth is measured over the smallest program" {
+    let square = probe([(1000, 100), (17_000, 200), (65_000, 1700)])
+    assert square.verdict() is .Slow { power, stage } && power > 1.95 && power < 2.05 && stage == "check/access"
+    assert probe([(1000, 100), (17_000, 200), (65_000, 500)]).verdict() is .Fine
+    // Steep, but too little time to matter.
+    assert probe([(1000, 100), (17_000, 105), (65_000, 300)]).verdict() is .Fine
+}
+
+test "a crash is reported before the growth that led to it" {
+    let p = probe([(1000, 100), (17_000, 200), (65_000, 1700), (129_000, 10)])
+    p.samples[3].ending = .TimedOut
+    assert p.outcome(.TimedOut) is .Slow { .. }
+    p.samples[3].ending = .Crashed("signal(11): stack")
+    assert p.outcome(.TimedOut) is .Crashed(_)
+}
+
+test "a program refused only when large is a limit, and one refused at once is invalid" {
+    let p = probe([(1000, 100), (17_000, 120), (65_000, 140)])
+    p.samples[2].ending = .Refused("nesting")
+    assert p.verdict() is .Limit("nesting")
+    p.samples[0].ending = .Refused("type_mismatch")
+    assert p.verdict() is .Invalid("type_mismatch")
+}
+
+test "a search starts with single parts and avoids what it knows" {
+    let s = Search.new(1)
+    assert s.next(3) == [Recipe.of(.Alone, .Many), Recipe.of(.Chain, .Many), Recipe.of(.Ring, .Many)]
+    s.started = s.first.len()
+    let known = Recipe.of(.Return, .Many)
+    s.known.push(known.clone())
+    let more = s.next(200)
+    assert more.len() == 200
+    for r in more { assert !r.repeats(known) }
+}

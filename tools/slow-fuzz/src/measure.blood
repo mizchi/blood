@@ -1,0 +1,346 @@
+/// Runs the compiler on rendered recipes and judges how its time grows.
+namespace slow_fuzz
+
+/// What is timed. `Check` starts from an empty store. The others start from a finished check of
+/// the same program: `Body`, `Const` and `Add` check it again with another function body, another
+/// constant or one more function, `Error` with a type error, and `Build` compiles it.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum Op { Check, Body, Const, Add, Error, Build }
+
+@derive(std.Eq, std.Json)
+pub enum Ending {
+    Done
+    /// The compiler said no, with this diagnostic code.
+    Refused(str)
+    TimedOut
+    /// Out of `Bench.memory_gib`; the text says where the compiler was allocating.
+    OutOfMemory(str)
+    /// Neither: a signal, or an exit without a diagnostic.
+    Crashed(str)
+}
+
+/// Time spent in one stage of the compiler.
+@derive(std.Eq, std.Json)
+pub struct Stage { pub name: str, pub us: u64 }
+
+/// One timed run.
+@derive(std.Json)
+pub struct Sample {
+    pub n: u64
+    pub bytes: u64
+    pub ending: Ending
+    pub us: u64 = 0
+    pub peak_kib: u64 = 0
+    pub allocs: u64 = 0
+    pub stages: Vec<Stage> = []
+}
+
+@derive(std.Json)
+priv struct StageRow { priv stage: str, priv total_ns: u64 = 0 }
+@derive(std.Json)
+priv struct SlowRow { priv stage: str, priv name: str = "", priv ns: u64 = 0 }
+@derive(Copy, std.Json)
+priv struct AllocRow { priv total_allocs: u64 = 0 }
+/// The fields read from `--self-profile-json`.
+@derive(std.Json)
+priv struct Profile {
+    priv wall_ns: u64
+    priv stages: Vec<StageRow> = []
+    priv slowest: Vec<SlowRow> = []
+    priv peak_rss_bytes: u64 = 0
+    priv alloc: AllocRow = AllocRow { total_allocs: 0 }
+}
+
+/// Stages whose time the profile also counts in the stage around them.
+priv const STAGE_PARTS: [(str, str); 2] = [("stage", "fallback_full_stage"), ("checkout_publish", "publish_catalog")]
+
+/// The self-profile's stages as parts that do not overlap: `check` holds the query kinds listed
+/// under `slowest`, so it is replaced by them and what is left over.
+priv fn stages_of(p: Profile) -> Vec<Stage> {
+    let out: Vec<Stage> = []
+    let inside: u64 = 0
+    for row in p.slowest {
+        if row.stage != "check" || row.name == "query wave" { continue }
+        inside += row.ns
+        out.push(Stage { name: "check/${row.name}", us: row.ns / 1000 })
+    }
+    for row in p.stages {
+        if row.stage == "check" {
+            out.push(Stage { name: "check/other", us: std.u64.saturating_sub(row.total_ns, inside) / 1000 })
+        } else {
+            out.push(Stage { name: row.stage.clone(), us: row.total_ns / 1000 })
+        }
+    }
+    for (outer, part) in STAGE_PARTS {
+        let of = [row.total_ns for row in p.stages if row.stage == part]
+        if of.is_empty() { continue }
+        for i in 0..out.len() { if out[i].name == outer { out[i].us = std.u64.saturating_sub(out[i].us, of[0] / 1000) } }
+    }
+    out
+}
+
+priv fn is_word(b: u8) -> bool { b == '_' || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') }
+
+/// The code in `[check] rejected type_mismatch: ...`, or the first line when there is none.
+pub fn refusal_code(text: str) -> str {
+    for word in ["rejected ", "unsupported construct: ", "unsupported "] {
+        let at = text.find(word) catch { NotFound => continue }
+        let from = at + word.len()
+        let to = from
+        while to < text.len() && is_word(text.byte(to)) { to += 1 }
+        if to > from { return text[from..to].clone() }
+    }
+    ""
+}
+
+/// Reads one finished run.
+pub fn sample_of(n: u64, bytes: u64, out: std.sys.Output) -> Sample {
+    let s = Sample { n, bytes, ending: .Done, us: out.elapsed_ms * 1000 }
+    if out.timed_out { s.ending = .TimedOut; return s }
+    let said: str = ""
+    for text in [out.stdout.clone(), out.stderr.clone()] {
+        for line in text.lines() {
+            if line.starts_with("{\"profile\"") {
+                let p = std.json.decode<Profile>(line) catch { std.json.Bad { .. } => continue }
+                s.us = p.wall_ns / 1000
+                s.peak_kib = p.peak_rss_bytes / 1024
+                s.allocs = p.alloc.total_allocs
+                s.stages = stages_of(p)
+            } else if !line.trim().is_empty() && said.len() < 2000 {
+                said.push(line)
+                said.push("\n")
+            }
+        }
+    }
+    if out.status is .Code(0) { return s }
+    for line in said.lines() { if line.contains("out_of_memory") { s.ending = .OutOfMemory(line.clone()); return s } }
+    let code = refusal_code(said)
+    s.ending = if out.status is .Code(1) && !code.is_empty() { .Refused(code) } else { .Crashed("${out.status}: ${said.trim()}") }
+    s
+}
+
+/// How the compiler is run.
+pub struct Bench {
+    pub blood: str
+    pub op: Op
+    /// Where the generated packages go; emptied as runs finish.
+    pub work: str
+    pub width: u64
+    pub timeout_s: u64
+    pub memory_gib: u64
+}
+
+/// One program to time.
+pub struct Task { pub recipe: Recipe, pub n: u64 }
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// A run of the compiler in `dir`, on one worker, so that time is work and a slow part cannot hide
+/// behind the other cores. The address space limit turns a runaway program into a crash report.
+priv fn command_in(b: Bench, dir: str, verb: Vec<str>, timeout_s: u64) -> std.sys.Command {
+    let cmd = std.sys.command("sh")
+    let limit = b.memory_gib * 1024 * 1024
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "ulimit -v $limit 2>/dev/null; export BLOOD_JOBS=1 BLOOD_OBJ_CACHE=0; exec \"$$@\"")
+    std.sys.arg(mut cmd, "slow-fuzz")
+    std.sys.arg(mut cmd, b.blood)
+    for a in ["--self-profile-json", "--db", "db"] { std.sys.arg(mut cmd, a) }
+    for a in verb { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, timeout_s * SECOND_NS)
+    cmd
+}
+
+/// Writes `files` as the package `p` in `dir`.
+pub fn write_package(dir: str, files: [File]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package { name: \"p\", entry: \"p.main\" }\n")?
+    std.sys.write_text(std.path.join(dir, "workspace.blood"), "Workspace { members: [\".\"] }\n")?
+    for f in files { std.sys.write_text(std.path.join(dir, f.name), f.text)? }
+}
+
+/// Times every task, `b.width` at once, in order.
+pub fn time_all(b: Bench, tasks: [Task]) -> Vec<Sample> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let entry = b.op is .Build
+    let sizes: Vec<u64> = []
+    let dirs: Vec<str> = []
+    let first: Vec<std.sys.Command> = []
+    let libs: Vec<str> = []
+    for t in tasks {
+        let files = render(t.recipe, t.n, entry)
+        let dir = std.path.join(b.work, "t${dirs.len()}")
+        write_package(dir, files)?
+        sizes.push(bytes_of(files))
+        // `render` puts `lib.blood`, the file that a change goes to, last.
+        libs.push(files[files.len() - 1].text.clone())
+        // The unmeasured check that fills the store gets longer: only the step after it is judged.
+        first.push(command_in(b, dir, ["check"], if b.op is .Check { b.timeout_s } else { b.timeout_s * 4 }))
+        dirs.push(dir)
+    }
+    let ran = std.sys.run_batch(first, b.width)?
+    let out = [sample_of(tasks[k].n, sizes[k], ran[k]) for k in 0..tasks.len()]
+    if !(b.op is .Check) {
+        let ready = [k for k in 0..tasks.len() if out[k].ending is .Done]
+        let second: Vec<std.sys.Command> = []
+        for k in ready {
+            if b.op.change() is .Some(c) { std.sys.write_text(std.path.join(dirs[k], "lib.blood"), libs[k].replace(c.0, c.1))? }
+            second.push(command_in(b, dirs[k], if entry { ["build", "--dev", "p.main", "-o", "out"] } else { ["check"] }, b.timeout_s))
+        }
+        let again = std.sys.run_batch(second, b.width)?
+        for i in 0..ready.len() {
+            let k = ready[i]
+            out[k] = sample_of(tasks[k].n, sizes[k], again[i])
+            if b.op is .Error {
+                // The refusal is the point of this run.
+                if out[k].ending is .Done { out[k].ending = .Crashed("a type error in `step` was accepted") }
+                if out[k].ending is .Refused(_) { out[k].ending = .Done }
+            }
+        }
+    }
+    for dir in dirs { std.sys.Fs.remove_tree(dir)? }
+    out
+}
+
+/// One recipe timed at growing sizes. The first sample is `n = 1`, the cost of starting up and of
+/// the features used, which every later sample is compared against.
+@derive(std.Json)
+pub struct Probe { pub recipe: Recipe, pub samples: Vec<Sample> }
+
+/// What a probe says about its recipe.
+@derive(std.Json)
+pub enum Verdict {
+    Fine
+    /// Time grows as `bytes` to this power, mostly in `stage`.
+    Slow { power: f64, stage: str }
+    TimedOut
+    OutOfMemory(str)
+    Crashed(str)
+    /// Refused beyond some size only: a limit of the compiler.
+    Limit(str)
+    /// Refused even at `n = 1`: the generator wrote something that is not valid.
+    Invalid(str)
+}
+
+/// When growth counts as slow: at least this power, and this much time over the `n = 1` run.
+pub const SLOW_POWER: f64 = 1.35
+pub const SLOW_US: u64 = 250_000
+
+pub fn Probe.last_done(p: Probe) -> u64 {
+    let at: u64 = 0
+    for k in 0..p.samples.len() { if p.samples[k].ending is .Done { at = k } }
+    at
+}
+
+/// Time of sample `k` over the `n = 1` run.
+pub fn Probe.extra_us(p: Probe, k: u64) -> u64 { std.u64.saturating_sub(p.samples[k].us, p.samples[0].us) }
+
+/// The power of `bytes` that time grew with between samples `a` and `b`. Time below a
+/// millisecond is taken as one, since it cannot be told from noise.
+pub fn Probe.power(p: Probe, a: u64, b: u64) -> f64 {
+    let base = p.samples[0].bytes
+    if p.samples[a].bytes <= base { return 0.0 }
+    let size = (p.samples[b].bytes - base).to_f64() / (p.samples[a].bytes - base).to_f64()
+    if size <= 1.0 { return 0.0 }
+    let cost = std.num.max(p.extra_us(b), 1000).to_f64() / std.num.max(p.extra_us(a), 1000).to_f64()
+    std.f64.ln(cost) / std.f64.ln(size)
+}
+
+/// The stage whose time grew most between the first sample and sample `k`.
+pub fn Probe.top_stage(p: Probe, k: u64) -> str {
+    let best: str = ""
+    let most: u64 = 0
+    for s in p.samples[k].stages {
+        let before: u64 = 0
+        for old in p.samples[0].stages { if old.name == s.name { before = old.us } }
+        let grew = std.u64.saturating_sub(s.us, before)
+        if grew > most { most = grew; best = s.name.clone() }
+    }
+    best
+}
+
+/// Microseconds each extra KiB of source cost at the largest finished size.
+pub fn Probe.us_per_kib(p: Probe) -> u64 {
+    let k = p.last_done()
+    if k == 0 { return 0 }
+    p.extra_us(k) * 1024 / std.num.max(p.samples[k].bytes - p.samples[0].bytes, 1)
+}
+
+/// The growth between the two largest finished sizes when it counts as slow, even if a larger size
+/// ran out of time.
+pub fn Probe.growth(p: Probe) -> Option<Verdict> {
+    let k = p.last_done()
+    if k < 2 || p.extra_us(k) < SLOW_US { return .None }
+    let power = p.power(k - 1, k)
+    if power < SLOW_POWER { .None } else { .Some(.Slow { power, stage: p.top_stage(k) }) }
+}
+
+pub fn Probe.verdict(p: Probe) -> Verdict {
+    if p.samples[0].ending is .Refused(code) { return .Invalid(code.clone()) }
+    for s in p.samples { if s.ending is .Crashed(why) { return .Crashed(why.clone()) } }
+    for s in p.samples { if s.ending is .OutOfMemory(at) { return .OutOfMemory(at.clone()) } }
+    for s in p.samples { if s.ending is .TimedOut { return .TimedOut } }
+    if p.growth() is .Some(slow) { return slow }
+    for s in p.samples { if s.ending is .Refused(code) { return .Limit(code.clone()) } }
+    .Fine
+}
+
+/// Times each recipe at `n = 1` and at every size in `bytes`, `repeats` times, keeping the fastest.
+pub fn probe_all(b: Bench, recipes: [Recipe], bytes: [u64], repeats: u64) -> Vec<Probe> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tasks: Vec<Task> = []
+    for r in recipes {
+        tasks.push(Task { recipe: r.clone(), n: 1 })
+        for size in bytes { tasks.push(Task { recipe: r.clone(), n: size_for(r, size, b.op is .Build) }) }
+    }
+    let best = time_all(b, tasks)?
+    for _ in 1..repeats {
+        let more = time_all(b, tasks)?
+        for k in 0..tasks.len() { if more[k].us < best[k].us { best[k] = more[k].clone() } }
+    }
+    let each = bytes.len() + 1
+    [Probe { recipe: recipes[k].clone(), samples: best[k * each..(k + 1) * each].to_vec() } for k in 0..recipes.len()]
+}
+
+/// How `r` grows: `n = 1`, then sizes that double from a sixteenth of `bytes`, one run at a time.
+/// Stops at the first size that does not finish, or once the next would likely pass the time
+/// limit, so that a recipe too slow for the search still shows its curve.
+pub fn curve(b: Bench, r: Recipe, bytes: u64) -> Probe needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let alone = Bench { width: 1, ..b.clone() }
+    let out = probe_all(alone, [r.clone()], [], 2)?[0].clone()
+    let size = bytes / 16
+    while size <= bytes {
+        let n = size_for(r, size, b.op is .Build)
+        size *= 2
+        if n <= out.samples[out.samples.len() - 1].n { continue }
+        let one = time_all(alone, [Task { recipe: r.clone(), n }])?[0].clone()
+        // Short runs are noisy and cheap to repeat.
+        if one.us < 1_000_000 {
+            let more = time_all(alone, [Task { recipe: r.clone(), n }])?
+            if more[0].us < one.us { one = more[0].clone() }
+        }
+        let is_last = !(one.ending is .Done) || one.us > b.timeout_s * 500_000
+        out.samples.push(one)
+        if is_last { break }
+    }
+    out
+}
+
+/// How long one `Op` takes on the smallest program, and where that time goes.
+@derive(std.Json)
+pub struct Floor { pub op: Op, pub ms: u64, pub stage: str }
+
+/// Times every `Op` on a program too small to matter, alone, taking the middle of three. Growth
+/// is judged over this cost, so nothing else would show an `Op` that is slow whatever the program.
+pub fn floors(b: Bench) -> Vec<Floor> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let out: Vec<Floor> = []
+    for op in ALL_OPS {
+        let task = Task { recipe: Recipe.of(.Let, .Once), n: 1 }
+        let runs = time_all(Bench { op, width: 1, ..b.clone() }, [task.clone(), task.clone(), task])?
+        runs.sort_by { x, y => x.us.cmp(y.us) }
+        let mid = runs[1].clone()
+        if !(mid.ending is .Done) { continue }
+        let most = Stage { name: "", us: 0 }
+        for s in mid.stages { if s.us > most.us { most = s.clone() } }
+        out.push(Floor { op, ms: mid.us / 1000, stage: most.name })
+    }
+    out
+}

@@ -1562,7 +1562,9 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         std.sys.Fs.write("$proj_fn/shape.blood", std.bytes.of_str("${shape_fn1}pub fn cube1(s: u64) -> u64 { s * s * s }\n"))?
         let lib_fn_chk1 = staged_open_std("b2976 case1 check1 std", mut disk, dir, id)
         let p_fn_chk1 = qv2_test_profile()
+        blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", "0")
         let r_fn_chk1 = staged_qv2_run("b2976 case1 bare check", CliInvocation { db: db_fn.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_fn, mut lib_fn_chk1, id, mut p_fn_chk1)
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
         if r_fn_chk1.code != 0u8 { staged_report("b2976 case1 bare check", "code=${r_fn_chk1.code} ${r_fn_chk1.text}") }
         assert r_fn_chk1.code == 0u8
         if p_fn_chk1.stats[stage_ord].calls == 0u64 { staged_report("b2976 case1 bare check", "FallbackFullStage calls=0") }
@@ -1585,7 +1587,9 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         std.sys.Fs.write("$proj_fn/shape.blood", std.bytes.of_str("${shape_fn2}pub fn cube2(s: u64) -> u64 { s * s * s + 1u64 }\n"))?
         let lib_fn_chk2 = staged_open_std("b2976 case1 check2 std", mut disk, dir, id)
         let p_fn_chk2 = qv2_test_profile()
+        blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", "0")
         let r_fn_chk2 = staged_qv2_run("b2976 case1 bare check round 2", CliInvocation { db: db_fn.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_fn, mut lib_fn_chk2, id, mut p_fn_chk2)
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
         if r_fn_chk2.code != 0u8 { staged_report("b2976 case1 bare check round 2", "code=${r_fn_chk2.code} ${r_fn_chk2.text}") }
         assert r_fn_chk2.code == 0u8
         if p_fn_chk2.stats[stage_ord].calls == 0u64 { staged_report("b2976 case1 bare check round 2", "FallbackFullStage calls=0") }
@@ -1631,7 +1635,9 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
 
         let lib_rm_chk = staged_open_std("b2976 case2 check std", mut disk, dir, id)
         let p_rm_chk = qv2_test_profile()
+        blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", "0")
         let r_rm_chk = staged_qv2_run("b2976 case2 bare check", CliInvocation { db: db_rm.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_rm, mut lib_rm_chk, id, mut p_rm_chk)
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
         if r_rm_chk.code != 0u8 { staged_report("b2976 case2 bare check", "code=${r_rm_chk.code} ${r_rm_chk.text}") }
         assert r_rm_chk.code == 0u8
         if p_rm_chk.stats[stage_ord].calls == 0u64 { staged_report("b2976 case2 bare check", "FallbackFullStage calls=0") }
@@ -1679,7 +1685,9 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         std.sys.Fs.write("$proj_mf2/shape.blood", std.bytes.of_str("${shape_mf2}pub fn cube_mf(s: u64) -> u64 { s * s * s }\n"))?
         let lib_mf2_chk2 = staged_open_std("b2976 case3 accepting check std", mut disk, dir, id)
         let p_mf2_chk2 = qv2_test_profile()
+        blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", "0")
         let r_mf2_chk2 = staged_qv2_run("b2976 case3 bare check after added fn", CliInvocation { db: db_mf2.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_mf2, mut lib_mf2_chk2, id, mut p_mf2_chk2)
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
         if r_mf2_chk2.code != 0u8 { staged_report("b2976 case3 bare check after added fn", "code=${r_mf2_chk2.code} ${r_mf2_chk2.text}") }
         assert r_mf2_chk2.code == 0u8
         if p_mf2_chk2.stats[stage_ord].calls == 0u64 { staged_report("b2976 case3 bare check after added fn", "FallbackFullStage calls=0") }
@@ -1759,22 +1767,27 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         assert !qv2_edited_from_staged(db_unp, unp_pin, q_bg_unp_cache, ImportSites {})
         assert !qv2_has_matching_staged_catalog(q_bg_unp_cache, unp_pin)
         std.sys.Fs.remove(staged_catalog_path(k2_cache_dir(db_unp))) ?? ()
-        let shape_unp = std.sys.Fs.read_text("$proj_unp/shape.blood")?
-        std.sys.Fs.write("$proj_unp/shape.blood", std.bytes.of_str("${shape_unp}pub fn cube_u(s: u64) -> u64 { s * s * s }\n"))?
-        let unp_empty_cache = "$dir/xdg-unp-empty"
-        blood.drive_core.host_setenv("XDG_CACHE_HOME", unp_empty_cache)
-        blood.drive_core.host_setenv("LOCALAPPDATA", unp_empty_cache)
-        let lib_unp2 = staged_open_std("b2976 case4 unprefixed check2 std", mut disk, dir, id)
-        let p_unp2 = qv2_test_profile()
-        let r_unp2 = staged_qv2_run("b2976 case4 unprefixed check after edit", CliInvocation { db: db_unp.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_unp, mut lib_unp2, id, mut p_unp2)
-        if r_unp2.code != 0u8 { staged_report("b2976 case4 unprefixed check after edit", "code=${r_unp2.code} ${r_unp2.text}") }
-        assert r_unp2.code == 0u8
-        assert p_unp2.stats[stage_ord].calls != 0u64
-        assert !(std.sys.Fs.exists(unp_empty_cache) ?? true)
-        let Option.Some(seal_unp2) = staged_read_index("b2976 case4 unprefixed seal2", k2_cache_dir(db_unp), .BranchGreen) else { assert false; return }
-        assert seal_unp2.image.prefix is .None
-        let unp_pin2 = blood.query.CacheStamp.of(blood.store_v2.recover_tip(k2_store_dir(db_unp))?)
-        assert seal_unp2.pin == unp_pin2 && unp_pin2.fence.generation.value > unp_pin.fence.generation.value
+        // Neither the overlay nor, with the snapshot turned off, the full-stage importer heals it.
+        for snapshot in ["", "0"] {
+            blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", snapshot)
+            let shape_unp = std.sys.Fs.read_text("$proj_unp/shape.blood")?
+            std.sys.Fs.write("$proj_unp/shape.blood", std.bytes.of_str("${shape_unp}pub fn cube_u$snapshot(s: u64) -> u64 { s * s * s }\n"))?
+            let unp_empty_cache = "$dir/xdg-unp-empty"
+            blood.drive_core.host_setenv("XDG_CACHE_HOME", unp_empty_cache)
+            blood.drive_core.host_setenv("LOCALAPPDATA", unp_empty_cache)
+            let lib_unp2 = staged_open_std("b2976 case4 unprefixed check2 std", mut disk, dir, id)
+            let p_unp2 = qv2_test_profile()
+            let r_unp2 = staged_qv2_run("b2976 case4 unprefixed check after edit", CliInvocation { db: db_unp.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_unp, mut lib_unp2, id, mut p_unp2)
+            if r_unp2.code != 0u8 { staged_report("b2976 case4 unprefixed check after edit", "code=${r_unp2.code} ${r_unp2.text}") }
+            assert r_unp2.code == 0u8
+            assert (p_unp2.stats[stage_ord].calls != 0u64) == (snapshot == "0")
+            assert !(std.sys.Fs.exists(unp_empty_cache) ?? true)
+            let Option.Some(seal_unp2) = staged_read_index("b2976 case4 unprefixed seal2", k2_cache_dir(db_unp), .BranchGreen) else { assert false; return }
+            assert seal_unp2.image.prefix is .None
+            let unp_pin2 = blood.query.CacheStamp.of(blood.store_v2.recover_tip(k2_store_dir(db_unp))?)
+            assert seal_unp2.pin == unp_pin2 && unp_pin2.fence.generation.value > unp_pin.fence.generation.value
+        }
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
         blood.drive_core.host_setenv("XDG_CACHE_HOME", cache_home)
         blood.drive_core.host_setenv("LOCALAPPDATA", cache_home)
 
@@ -2058,14 +2071,92 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         let empty_cache = "$dir/xdg-empty"
         blood.drive_core.host_setenv("XDG_CACHE_HOME", empty_cache)
         blood.drive_core.host_setenv("LOCALAPPDATA", empty_cache)
-        let lib_frz_check = staged_open_std("b2976 case4 frozen check std", mut disk, dir, id)
-        let p_frz_check = qv2_test_profile()
-        let r_frz_check = staged_qv2_run("b2976 case4 frozen check", CliInvocation { db: db_frz.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }, proj_frz, mut lib_frz_check, id, mut p_frz_check)
-        if r_frz_check.code != 0u8 { staged_report("b2976 case4 frozen check", "code=${r_frz_check.code} ${r_frz_check.text}") }
-        assert r_frz_check.code == 0u8
-        assert p_frz_check.stats[stage_ord].calls != 0u64
-        assert lc_tree(db_frz) == tree_before
-        assert !(std.sys.Fs.exists(empty_cache) ?? true)
+        // Neither the overlay nor, with the snapshot turned off, the full-stage importer writes.
+        for snapshot in ["", "0"] {
+            blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", snapshot)
+            let lib_frz_check = staged_open_std("b2976 case4 frozen check std", mut disk, dir, id)
+            let p_frz_check = qv2_test_profile()
+            let r_frz_check = staged_qv2_run("b2976 case4 frozen check", CliInvocation { db: db_frz.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }, proj_frz, mut lib_frz_check, id, mut p_frz_check)
+            if r_frz_check.code != 0u8 { staged_report("b2976 case4 frozen check", "code=${r_frz_check.code} ${r_frz_check.text}") }
+            assert r_frz_check.code == 0u8
+            assert (p_frz_check.stats[stage_ord].calls != 0u64) == (snapshot == "0")
+            assert lc_tree(db_frz) == tree_before
+            assert !(std.sys.Fs.exists(empty_cache) ?? true)
+        }
+    }
+}
+
+test "qv2_b2976: an added struct or removed file after a staged-only checkout seals StdPrefix without a full-stage import" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_env = bp_save_env([
+            "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE", "BLOOD_RT_SCRUB",
+            "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT", "BLOOD_OBJ_CACHE",
+            "BLOOD_QUERY_PROFILE", "XDG_CACHE_HOME", "LOCALAPPDATA",
+        ])
+        defer { bp_restore_env(saved_env) }
+        for name in ["BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE", "BLOOD_RT_SCRUB", "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT"] { bp_unsetenv(name) }
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+        blood.drive_core.host_setenv("BLOOD_QUERY_PROFILE", "0")
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "qv2-b2976-held")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+        blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
+        let std_src = "${KF_ASSERTS_SHIM}pub fn std_helper(x: u64) -> u64 { x + 1u64 }\nnamespace std.rt;\npub fn rt_leaf() {}\npub fn buf_flush() { rt_leaf() }\n"
+        for i in 0u64..80u64 { std_src = "${std_src}pub fn std_pad_${i}(x: u64) -> u64 { x + ${i}u64 }\n" }
+        assert staged_std_source("b2976 held seed std source", dir, std_src) == 0u8
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(121), "")?
+        let stage_ord = blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()
+        let all = TestRequest { targets: [], engine: .Vm }
+        let one = TestRequest { targets: ["shape.blood"], engine: .Vm }
+        let shape = "namespace t;\npub fn area(s: u64) -> u64 { s * s }\ntest \"area_ok\" { assert total(area(2u64)) == 5u64 }\n"
+
+        // `gone` removes a whole file first; `scoped` leaves a staged catalog but no staged marker.
+        for (name, gone, scoped) in [("add", false, false), ("remove", true, false), ("scoped", false, true)] {
+            let proj = "$dir/$name"
+            let db = "$dir/db-$name"
+            std.os.mkdir_all(proj)?
+            std.sys.Fs.write("$proj/package.blood", std.bytes.of_str("Package { name: \"t\", version: \"0.1.0\" }\n"))?
+            std.sys.Fs.write("$proj/main.blood", std.bytes.of_str("namespace t;\npub fn total(x: u64) -> u64 { std.std_helper(x) }\ntest \"adds\" { assert total(2u64) == 3u64 }\n"))?
+            std.sys.Fs.write("$proj/shape.blood", std.bytes.of_str(shape))?
+            std.sys.Fs.write("$proj/extra.blood", std.bytes.of_str("namespace t_extra;\npub fn halve(x: u64) -> u64 { x / 2u64 }\ntest \"half\" { assert halve(4u64) == 2u64 }\n"))?
+            let test_inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: all.clone() }, verb: "test" }
+            let check_inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
+            let lib = staged_open_std("b2976 held $name first std", mut disk, dir, id)
+            let prof = qv2_test_profile()
+            if scoped {
+                assert staged_qv2_run("b2976 held $name first check", check_inv, proj, mut lib, id, mut prof).code == 0u8
+                std.os.remove_all(k2_cache_dir(db))?
+                let part = CliInvocation { cmd: .Check { names: ["main.blood"] }, ..check_inv.clone() }
+                assert staged_qv2_run("b2976 held $name scoped check", part, proj, mut lib, id, mut prof).code == 0u8
+            } else {
+                let first = staged_test_checkout("b2976 held $name cold test", mut disk, test_inv, all, proj, proj, mut lib, id, mut prof)
+                staged_assert_receipt("b2976 held $name cold test", first, 3u64, 0u64)
+            }
+            assert std.sys.Fs.exists(staged_catalog_path(k2_cache_dir(db)))?
+            assert std.sys.Fs.exists(staged_checkout_path(db))? == !scoped
+            assert !(std.sys.Fs.exists("${k2_cache_dir(db)}/HEAD") ?? true)
+
+            let text = shape.clone()
+            for round in 1u64..=2u64 {
+                if gone && round == 1u64 { std.sys.Fs.remove("$proj/extra.blood")? } else {
+                    text.push("pub struct Cube$round { side: u64 }\npub fn cube$round(c: Cube$round) -> u64 { c.side * c.side * c.side }\n")
+                    std.sys.Fs.write("$proj/shape.blood", std.bytes.of_str(text))?
+                }
+                let label = "b2976 held $name round $round"
+                let round_lib = staged_open_std(label, mut disk, dir, id)
+                let round_prof = qv2_test_profile()
+                let checked = staged_qv2_run(label, check_inv, proj, mut round_lib, id, mut round_prof)
+                if checked.code != 0u8 { staged_report(label, checked.text) }
+                assert checked.code == 0u8
+                assert round_prof.stats[stage_ord].calls == 0u64
+                assert !(std.sys.Fs.exists(staged_checkout_path(db)) ?? true)
+                let Option.Some(seal) = staged_read_index(label, k2_cache_dir(db), .BranchGreen) else { assert false; return }
+                assert seal.image.prefix is .Some(_) && seal.library != 0u32
+                let part = CliInvocation { cmd: .Test { req: one.clone() }, ..test_inv.clone() }
+                staged_assert_receipt(label, staged_test_checkout(label, mut disk, part, one, proj, proj, mut round_lib, id, mut round_prof), 1u64, 0u64)
+            }
+        }
     }
 }
 

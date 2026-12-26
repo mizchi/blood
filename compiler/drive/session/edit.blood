@@ -2197,7 +2197,7 @@ fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal 
         qv2_sub_end(mut prof, blood.drive_core.ProfileStage.FallbackFullStage, full_t0)
         result
     }
-    let edits_len = edits.len() + sites.library.records()
+    let edits_len = edits.len() + sites.library.added()
     if admit_reject_frozen_drift(policy, edits_len, inv.db, owner, lib, capture, program, q, inv.cmd, root) {
         fail HostRefusal { text: FROZEN_DRIFT_MESSAGE }
     }

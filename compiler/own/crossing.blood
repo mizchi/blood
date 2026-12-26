@@ -114,7 +114,7 @@ priv fn crossing_judge_with_tbl(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: 
             check_closure_input(g, child)?
         } else { check_closure_input(g, cl)? }
         let d = build_body_domains_from(body, env, oracle.slot_sigs, [])?
-        let co = build_callee_oracle_with_tbl(body, owner, cl_tbl, self_row, env, mut d, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs)?
+        let co = build_callee_oracle_with_tbl(body, owner, cl_tbl, self_row, env, mut d, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs, [])?
         let judged = crossing_body(body, cl_tbl, owner, self_row, CrossingScope.Closure, env, d, co)?
         for diag in judged.diags { out.diags.push(diag.clone()) }
         for bound in judged.slot_bounds { note_slot_bound(mut out.slot_bounds, bound) }

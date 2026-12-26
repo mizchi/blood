@@ -1,0 +1,9 @@
+/// `blood-mutate`: mutation testing for Blood. It changes one operator, literal, condition or call
+/// at a time in a private copy of the workspace, runs the tests that reach the change with
+/// `blood test --json`, and names every change no test noticed.
+Package {
+    name: "blood-mutate"
+    src: "."
+    entry: "blood_mutate.main"
+    deps: [Dep { name: "syntax", caps: [] }]
+}

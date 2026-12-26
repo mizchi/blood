@@ -1,0 +1,224 @@
+/// What a generated program is made of: a tree of parts, some of them repeated `n` times. The
+/// search edits recipes and never program text, so every program it tries is meant to be valid.
+namespace slow_fuzz
+
+/// One building block. `render.blood` holds the text of each.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum Part {
+    // Functions, by how they call each other. Their inner parts are the body.
+    Alone, Chain, Ring, Fan, Layers, Tree,
+    // Other declarations.
+    Fields, FieldsDerived, FieldsJson, Variants, VariantsDerived, Structs, StructsCopy, Options, Impls, Methods, Instances
+    GenericChain, Params, Consts, Table, Fails, Services, Tests, Comments, Files
+    // Statements that hold others.
+    If, IfElse, While, For, Block, Arm, IfIs, Try, Closure
+    // One statement.
+    Let, LetChain, Assign, Branch, Return, LetElse, Owned, OwnedUsed, View, ViewShared, Push, Call, Catch, Fallback, Struct
+    Field, Match, Lambda, Defer, Borrow, Tuple, Array, Index, Generic, Method, Clone, MoveIn, MoveChain, MoveMaybe, Interp
+    Assert, Insert
+    // One statement whose expression has `n` terms.
+    Xors, Dots, Calls, Parens, ElseIfs, Arms, TextArms, Guards, List, Holes, Text, Fallbacks, Ands
+}
+
+/// Where a part may stand.
+@derive(Copy, std.Eq)
+pub enum Place { Function, Declaration, Holder, Statement, Wide }
+
+/// Every part, in the order the search first tries them alone.
+pub fn all_parts() -> Vec<Part> {
+    [
+        .Alone, .Chain, .Ring, .Fan, .Layers, .Tree
+        .Fields, .FieldsDerived, .FieldsJson, .Variants, .VariantsDerived, .Structs, .StructsCopy, .Options, .Impls, .Methods, .Instances
+        .GenericChain, .Params, .Consts, .Table, .Fails, .Services, .Tests, .Comments, .Files
+        .If, .IfElse, .While, .For, .Block, .Arm, .IfIs, .Try, .Closure
+        .Let, .LetChain, .Assign, .Branch, .Return, .LetElse, .Owned, .OwnedUsed, .View, .ViewShared, .Push, .Call, .Catch, .Fallback, .Struct
+        .Field, .Match, .Lambda, .Defer, .Borrow, .Tuple, .Array, .Index, .Generic, .Method, .Clone, .MoveIn, .MoveChain, .MoveMaybe, .Interp
+        .Assert, .Insert
+        .Xors, .Dots, .Calls, .Parens, .ElseIfs, .Arms, .TextArms, .Guards, .List, .Holes, .Text, .Fallbacks, .Ands
+    ]
+}
+
+pub fn Part.place(p: Part) -> Place {
+    match p {
+        .Alone | .Chain | .Ring | .Fan | .Layers | .Tree => .Function,
+        .Fields | .FieldsDerived | .FieldsJson | .Variants | .VariantsDerived | .Structs | .StructsCopy | .Options | .Impls | .Methods
+        | .Instances | .GenericChain | .Params | .Consts | .Table | .Fails | .Services | .Tests | .Comments | .Files => .Declaration,
+        .If | .IfElse | .While | .For | .Block | .Arm | .IfIs | .Try | .Closure => .Holder,
+        .Xors | .Dots | .Calls | .Parens | .ElseIfs | .Arms | .TextArms | .Guards | .List | .Holes | .Text | .Fallbacks | .Ands => .Wide,
+        _ => .Statement,
+    }
+}
+
+/// The part's bare name.
+pub fn Part.word(p: Part) -> str { std.text.show(p).replace("Part.", "") }
+
+/// How often a part occurs: once, `n` times in a row, or `n` deep inside itself (holders only).
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum Times { Once, Many, Deep }
+
+@derive(std.Eq, std.Json)
+pub struct Node {
+    pub part: Part
+    pub times: Times
+    pub inner: Vec<Node> = []
+}
+
+/// A program shape. `render` turns it into source for any `n`.
+@derive(std.Eq, std.Json)
+pub struct Recipe { pub items: Vec<Node> }
+
+pub fn Node.of(part: Part, times: Times) -> Node { Node { part, times } }
+
+/// A recipe that repeats `part` alone.
+pub fn Recipe.of(part: Part, times: Times) -> Recipe {
+    match part.place() {
+        .Function | .Declaration => Recipe { items: [Node.of(part, times)] },
+        _ => Recipe { items: [Node { part: .Alone, times: .Once, inner: [Node.of(part, times)] }] },
+    }
+}
+
+priv fn add_key(node: Node, mut out: Vec<str>) {
+    let mark = match node.times { .Once => "", .Many => "*", .Deep => "^" }
+    // A lone function only carries its body.
+    if !(node.part is .Alone && node.times is .Once) { out.push("${node.part.word()}$mark") }
+    for one in node.inner { add_key(one, mut out) }
+}
+
+/// The parts of a recipe as sorted words, `*` for many and `^` for deep.
+pub fn Recipe.key(r: Recipe) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in r.items { add_key(item, mut out) }
+    out.sort()
+    out
+}
+
+/// Whether every word of `known` is in `r`, so that `r` would only find `known` again.
+pub fn Recipe.repeats(r: Recipe, known: Recipe) -> bool {
+    let words = r.key()
+    let at: u64 = 0
+    for want in known.key() {
+        while at < words.len() && words[at] != want { at += 1 }
+        if at == words.len() { return false }
+        at += 1
+    }
+    true
+}
+
+priv fn show_node(node: Node, mut out: str) {
+    out.push(node.part.word())
+    match node.times { .Once => (), .Many => out.push("*n"), .Deep => out.push("^n") }
+    if node.inner.len() > 0 {
+        out.push(" {")
+        for one in node.inner { out.push(" "); show_node(one, mut out) }
+        out.push(" }")
+    }
+}
+
+/// The recipe in one line: `Alone { Owned*n Return*n }`.
+impl std.Show for Recipe {
+    fn show(r: Self, mut s: str) {
+        for i in 0..r.items.len() {
+            if i > 0 { s.push(", ") }
+            show_node(r.items[i], mut s)
+        }
+    }
+}
+
+priv fn grows(nodes: [Node]) -> bool {
+    for one in nodes { if !(one.times is .Once) || grows(one.inner) { return true } }
+    false
+}
+
+/// Whether `n` changes the program at all.
+pub fn Recipe.has_growth(r: Recipe) -> bool { grows(r.items) }
+
+priv fn count(nodes: [Node]) -> u64 {
+    let total: u64 = 0
+    for one in nodes { total += 1 + count(one.inner) }
+    total
+}
+
+pub fn Recipe.size(r: Recipe) -> u64 { count(r.items) }
+
+/// Every list that is one step simpler than `nodes`: a node gone, replaced by what it holds, no
+/// longer repeated, or simpler inside.
+priv fn simpler(nodes: [Node]) -> Vec<Vec<Node>> {
+    let out: Vec<Vec<Node>> = []
+    for at in 0..nodes.len() {
+        let one = nodes[at].clone()
+        let before = nodes[0..at].to_vec()
+        let after = nodes[at + 1..nodes.len()].to_vec()
+        let with: Vec<Vec<Node>> = [[]]
+        if one.part.place() is .Holder && one.inner.len() > 0 { with.push(one.inner.clone()) }
+        if !(one.times is .Once) { with.push([Node { times: .Once, ..one.clone() }]) }
+        if one.times is .Deep { with.push([Node { times: .Many, ..one.clone() }]) }
+        if one.part.place() is .Function && !(one.part is .Alone) { with.push([Node { part: .Alone, ..one.clone() }]) }
+        for inner in simpler(one.inner) { with.push([Node { part: one.part, times: one.times, inner: inner.clone() }]) }
+        for middle in with {
+            let next = before.clone()
+            next.append_cloned(middle)
+            next.append_cloned(after)
+            out.push(next)
+        }
+    }
+    out
+}
+
+/// Every recipe one step simpler than `r` that still grows, smallest first.
+pub fn Recipe.simpler(r: Recipe) -> Vec<Recipe> {
+    let out: Vec<Recipe> = []
+    for items in simpler(r.items) {
+        let next = Recipe { items: items.clone() }
+        if next.has_growth() && !out.contains(next) { out.push(next) }
+    }
+    out.sort_by { a, b => a.size().cmp(b.size()) }
+    out
+}
+
+priv fn pick_part(mut rng: std.rand.Rng, want: Place) -> Part {
+    let fit = all_parts().filter { p => p.place() == want }
+    fit[rng.below(fit.len())]
+}
+
+priv fn random_times(mut rng: std.rand.Rng, part: Part) -> Times {
+    match rng.below(5) { 0 | 1 => .Once, 2 if part.place() is .Holder => .Deep, _ => .Many }
+}
+
+/// A random statement; holders stop two levels down.
+priv fn random_statement(mut rng: std.rand.Rng, level: u64) -> Node {
+    let place: Place = match rng.below(10) { 0 | 1 | 2 if level < 2 => .Holder, 3 | 4 => .Wide, _ => .Statement }
+    let part = pick_part(mut rng, place)
+    let times = random_times(mut rng, part)
+    let inner: Vec<Node> = []
+    if place is .Holder { for _ in 0..1 + rng.below(2) { inner.push(random_statement(mut rng, level + 1)) } }
+    Node { part, times, inner }
+}
+
+priv fn random_item(mut rng: std.rand.Rng) -> Node {
+    if rng.below(4) == 0 { return Node.of(pick_part(mut rng, .Declaration), .Many) }
+    let part: Part = if rng.below(2) == 0 { .Alone } else { pick_part(mut rng, .Function) }
+    let times: Times = if part is .Alone && rng.below(3) > 0 { .Once } else { .Many }
+    Node { part, times, inner: [random_statement(mut rng, 0) for _ in 0..1 + rng.below(4)] }
+}
+
+/// A fresh random recipe that grows with `n`.
+pub fn random_recipe(mut rng: std.rand.Rng) -> Recipe {
+    loop {
+        let r = Recipe { items: [random_item(mut rng) for _ in 0..1 + rng.below(8) / 6] }
+        if r.has_growth() { return r }
+    }
+}
+
+/// `r` with one random change: a statement added to a function, a simplification, or another item.
+pub fn mutate(mut rng: std.rand.Rng, r: Recipe) -> Recipe {
+    let next = r.clone()
+    let at = rng.below(next.items.len())
+    if next.items[at].part.place() is .Function && rng.below(3) > 0 {
+        next.items[at].inner.push(random_statement(mut rng, 0))
+        return next
+    }
+    let less = r.simpler()
+    if less.len() > 0 && rng.below(2) == 0 { return less[rng.below(less.len())].clone() }
+    next.items.push(random_item(mut rng))
+    next
+}

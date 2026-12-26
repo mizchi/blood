@@ -1361,11 +1361,16 @@ pub fn import_query_edits(mut owner: blood.store_v2.Session, lib: QueryStd, delt
     import_query_batch(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut index, .None, test_paths)?
 }
 
-fn import_query_batch(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
+/// `mounted` carries a sealed library's names and the rows the branch holds beside that library:
+/// the batch then binds and settles only the checkout's own declarations.
+fn import_query_batch(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move mounted: Option<(blood.ingest.FrozenNames, Vec<blood_core.DefEntry>)>, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let pkgs = delta.pkgs.clone()
 
     // ---- the branch this batch is judged against --------------------------------------------
-    let listed = try { qv2_entries(mut owner)? } catch { fault => fail ImportFault.Query(fault) }
+    let (frozen, listed) = match move mounted {
+        .Some((names, rows)) => (Option<blood.ingest.FrozenNames>.Some(move names), move rows)
+        .None => (Option<blood.ingest.FrozenNames>.None, try { qv2_entries(mut owner)? } catch { fault => fail ImportFault.Query(fault) })
+    }
     let base_by_name = Map.with_capacity<blood_core.DefName, blood_core.DefId>(listed.len())
     let base_by_id = Map.with_capacity<blood_core.DefId, u64>(listed.len())
     for i in 0..listed.len() {
@@ -1395,8 +1400,8 @@ fn import_query_batch(mut owner: blood.store_v2.Session, lib: QueryStd, delta: b
     // ---- the real binder: one capture, one candidate, no K1 cache ----------------------------
     let cand = try {
         if frozen is .Some(names) {
-            let mounted = blood.ingest.NameIndex { pkgs: pkgs.clone(), frozen: move names }
-            blood.ingest.stage_mounted(delta, rule, workers, move mounted)?
+            let library = blood.ingest.NameIndex { pkgs: pkgs.clone(), frozen: move names }
+            blood.ingest.stage_mounted(delta, rule, workers, move library)?
         } else { lib.stage(delta, rule, workers)? }
     } catch {
         blood.drive_core.Corrupt { .. } => fail ImportFault.Query(.Invalid)

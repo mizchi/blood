@@ -176,6 +176,21 @@ function whole(a) { return new Slice(a, 0, a.length); }
 function strspan(s) { return whole(strcodes(s)); }
 function subslice(s, from, to) { if (!(from <= to && to <= s.n)) trap(3); return new Slice(s.a, s.o + from, to - from); }
 function bytes(s) { const a = new Array(s.length); for (let i = 0; i < a.length; i++) a[i] = s.charCodeAt(i); return a; }
+function nums(s, k) {
+  const a = [];
+  let x = 0, v = 0, m = 1, q = -1;
+  for (let i = 0; i < s.length; i++) {
+    let c = s.charCodeAt(i) - 35;
+    if (c > 57) c--;
+    if (c >= 45) { v += (c - 45) * m; m *= 46; continue; }
+    v += c * m; m = 1;
+    if (k < 2) a.push(k ? x += v : v);
+    else if (q < 0) q = v;
+    else { for (; v >= 0; v--) a.push(q); q = -1; }
+    v = 0;
+  }
+  return a;
+}
 function filled(n, x) { const a = []; for (let i = 0; i < n; i++) a.push(x); return a; }
 function popped(b) { if (b.length === 0) trap(3); return b.pop(); }
 function shrink(b, n) { if (n < b.length) b.length = n; }

@@ -100,3 +100,34 @@ pub fn reached_runtime(runtime: str, program: str) -> str {
     for i in 0..parts.len() { if keep[i] { out.push(parts[i]) } }
     out
 }
+
+/// Appends `n` as base 46 digits, lowest first. A digit from 45 up says another follows.
+priv fn digits(mut out: str, n: u64) {
+    let left = n
+    while true {
+        let more = left >= 45
+        let c = if more { 45 + left % 46 } else { left }
+        // Printable, and neither a quote nor a backslash.
+        out.push_char(std.text.Char((if c > 56 { c + 36 } else { c + 35 }).to_u32()))
+        if !more { return }
+        left = (left - left % 46) / 46
+    }
+}
+
+/// `ns` as the shortest call of the runtime's `nums`: each number, each step up from the last, or
+/// each run of one number.
+pub fn packed(ns: Vec<u64>) -> Option<str> {
+    if ns.any(|n| n >= 0x100_0000_0000) { return .None }
+    let plain = ""; let runs = ""; let steps = ""; let rising = true
+    let from: u64 = 0
+    for i in 0..ns.len() {
+        digits(mut plain, ns[i])
+        if i > 0 && ns[i] < ns[i - 1] { rising = false }
+        if rising { digits(mut steps, if i == 0 { ns[0] } else { ns[i] - ns[i - 1] }) }
+        if i + 1 == ns.len() || ns[i + 1] != ns[i] { digits(mut runs, ns[i]); digits(mut runs, i - from); from = i + 1 }
+    }
+    let best = "nums(\"$plain\", 0)"
+    if rising && steps.len() < plain.len() { best = "nums(\"$steps\", 1)" }
+    let run = "nums(\"$runs\", 2)"
+    .Some(if run.len() < best.len() { run } else { best })
+}

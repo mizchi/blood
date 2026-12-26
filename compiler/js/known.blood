@@ -1,0 +1,388 @@
+/// What no run of the whole program does: a value that is always one constant, an enum variant
+/// nobody makes, and the blocks only those lead to. Every fact starts at "never" and only grows,
+/// so what is left once nothing changes holds for every run.
+namespace blood.js
+
+/// Everything one place ever holds. `Case` is an enum value of that variant, whatever its payload.
+@derive(Copy, Eq)
+pub enum Val { Never, Bits { v: u64 }, Case { v: u32 }, Any }
+
+priv struct Facts {
+    /// The variants something makes, as `case_key`.
+    priv made: Set<u64>,
+    /// What the fields of each struct and variant ever hold, over every value of the type.
+    priv fields: Map<u64, Val>,
+    priv regs: Vec<Vec<Val>>,
+    priv slots: Vec<Vec<Val>>,
+    priv rets: Vec<Val>,
+    priv run: Vec<Vec<bool>>,
+    /// The enum whose tag each register holds, plus one.
+    priv tags: Vec<Vec<u64>>,
+    /// Types that values from outside the program may have.
+    priv open: Set<u32>,
+    priv live: Vec<bool>,
+    priv baked: Set<u32>,
+    priv more: bool,
+}
+
+/// The program being read. Body `i` is function `i`, then the initialiser of constant `i - functions`.
+priv struct Whole { priv m: compiler.BirModule, priv t: Tables, priv opaque: Vec<bool> }
+
+priv fn body(w: Whole, b: u64) -> compiler.BirFunction { if b < w.m.functions.len() { w.m.functions[b].function.clone() } else { w.m.consts[b - w.m.functions.len()].init_fn.clone() } }
+priv fn fields_of(w: Whole, def: u32) -> Vec<compiler.BirField> { match w.t.structs.get_cloned(def) { .Some(r) => w.m.structs[r].fields.clone(), .None => [] } }
+priv fn variants_of(w: Whole, def: u32) -> Vec<compiler.BirVariantDef> { match w.t.enums.get_cloned(def) { .Some(r) => w.m.enums[r].variants.clone(), .None => [] } }
+priv fn case_key(def: u32, v: u32) -> u64 { (def.to_u64() << 32) | v.to_u64() }
+priv fn slot_key(def: u32, v: u64, i: u64) -> u64 { (def.to_u64() << 32) | (v << 16) | i }
+/// A struct's fields sit past every variant number.
+priv const PLAIN: u64 = 0xffff
+
+priv fn join(a: Val, b: Val) -> Val { if a is .Never || a == b { b } else if b is .Never { a } else { .Any } }
+
+priv fn grow_field(mut x: Facts, key: u64, v: Val) {
+    let old = x.fields.get_cloned(key) ?? Val.Never
+    let now = join(old, v)
+    if now != old { x.fields.insert(key, now); x.more = true }
+}
+priv fn grow_slot(mut x: Facts, b: u64, s: u32, v: Val) {
+    let old = x.slots[b][s.to_u64()]; let now = join(old, v)
+    if now != old { x.slots[b][s.to_u64()] = now; x.more = true }
+}
+priv fn grow_reg(mut x: Facts, b: u64, r: u32, v: Val) {
+    let old = x.regs[b][r.to_u64()]; let now = join(old, v)
+    if now != old { x.regs[b][r.to_u64()] = now; x.more = true }
+}
+priv fn make(mut x: Facts, def: u32, v: u32) { if !x.made.contains(case_key(def, v)) { x.made.insert(case_key(def, v)); x.more = true } }
+priv fn enter(mut x: Facts, b: u64) { if !x.live[b] { x.live[b] = true; x.more = true } }
+
+/// Anything of type `ty` may exist.
+priv fn open(w: Whole, mut x: Facts, ty: u32) {
+    if x.open.contains(ty) { return }
+    x.open.insert(ty); x.more = true
+    match w.m.types[ty.to_u64()] {
+        .Struct { def } => {
+            let fs = fields_of(w, def)
+            for i in 0..fs.len() { grow_field(mut x, slot_key(def, PLAIN, i), .Any); open(w, mut x, fs[i].ty) }
+        }
+        .Enum { def } => {
+            let vs = variants_of(w, def)
+            for v in 0..vs.len() {
+                make(mut x, def, v.to_u32())
+                for i in 0..vs[v].fields.len() { grow_field(mut x, slot_key(def, v, i), .Any); open(w, mut x, vs[v].fields[i].ty) }
+            }
+        }
+        .Tuple { items } => for i in items { open(w, mut x, i) }
+        .Array { elem, .. } | .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } | .RuntimeCell { elem, .. } => open(w, mut x, elem)
+        .Fn { ret, .. } | .Closure { ret, .. } => open(w, mut x, ret)
+        _ => ()
+    }
+}
+
+/// The type a place's last step is taken from.
+priv fn base_type(f: compiler.BirFunction, p: compiler.BirPlace) -> u32 {
+    let ty = f.slots[p.root.to_u64()].ty
+    for i in 0..p.projections.len() - 1 {
+        ty = match p.projections[i] {
+            .Variant { field_ty, .. } | .Field { field_ty, .. } | .UnionField { field_ty, .. } => field_ty
+            .Index { elem_ty, .. } | .Deref { elem_ty, .. } => elem_ty
+        }
+    }
+    ty
+}
+/// The field a place names, when that is what it ends in.
+priv fn place_field(w: Whole, f: compiler.BirFunction, p: compiler.BirPlace) -> Option<u64> {
+    let last = p.projections[p.projections.len() - 1]
+    match (last, w.m.types[base_type(f, p).to_u64()]) {
+        (.Field { field_idx, .. }, .Struct { def }) => .Some(slot_key(def, PLAIN, field_idx))
+        (.Variant { variant_idx, field_idx, .. }, .Enum { def }) => .Some(slot_key(def, variant_idx.to_u64(), field_idx))
+        _ => .None
+    }
+}
+priv fn held(w: Whole, x: Facts, b: u64, f: compiler.BirFunction, p: compiler.BirPlace) -> Val {
+    if p.projections.len() == 0 { return x.slots[b][p.root.to_u64()] }
+    let key = place_field(w, f, p) ?? return .Any
+    x.fields.get_cloned(key) ?? .Never
+}
+priv fn put_place(w: Whole, mut x: Facts, b: u64, f: compiler.BirFunction, p: compiler.BirPlace, v: Val) {
+    if p.projections.len() == 0 { grow_slot(mut x, b, p.root, v); return }
+    grow_field(mut x, place_field(w, f, p) ?? return, v)
+}
+
+/// The tag a value of enum `def` may have.
+priv fn tag_of(w: Whole, x: Facts, def: u32, v: Val) -> Val {
+    match v { .Case { v: c } => return .Bits { v: c.to_u64() }, .Never => return .Never, _ => () }
+    let all: Val = .Never
+    let n = variants_of(w, def).len()
+    for c in 0..n { if x.made.contains(case_key(def, c.to_u32())) { all = join(all, .Bits { v: c }) } }
+    all
+}
+
+priv fn exact(w: Whole, ty: u32) -> bool { match w.m.types[ty.to_u64()] { .Bool => true, .Scalar { scalar } => !(scalar is .F16 | .F32 | .F64), _ => false } }
+priv fn flag(on: bool) -> Val { .Bits { v: if on { 1 } else { 0 } } }
+
+priv fn weigh(w: Whole, x: Facts, b: u64, op: compiler.BirBinOp, ty: u32, l: u32, r: u32) -> Val {
+    if !exact(w, ty) { return .Any }
+    let (a, c) = (x.regs[b][l.to_u64()], x.regs[b][r.to_u64()])
+    if a is .Never || c is .Never { return .Never }
+    let unsigned = w.m.types[ty.to_u64()] is .Bool || w.m.types[ty.to_u64()] is .Scalar { scalar: .U8 | .U16 | .U32 | .U64 }
+    if a is .Bits { v: p } && c is .Bits { v: q } {
+        return match op {
+            .Eq => flag(p == q), .Ne => flag(p != q)
+            .Lt if unsigned => flag(p < q), .Le if unsigned => flag(p <= q), .Gt if unsigned => flag(p > q), .Ge if unsigned => flag(p >= q)
+            .BitAnd => .Bits { v: p & q }, .BitOr => .Bits { v: p | q }
+            _ => .Any
+        }
+    }
+    // A tag nobody makes equals no value of the enum.
+    for (tag, other) in [(l, c), (r, a)] {
+        let e = x.tags[b][tag.to_u64()]
+        if e > 0 && other is .Bits { v: q } && !x.made.contains(case_key((e - 1).to_u32(), q.to_u32())) {
+            if op is .Eq { return flag(false) }
+            if op is .Ne { return flag(true) }
+        }
+    }
+    if w.m.types[ty.to_u64()] is .Bool {
+        if op is .BitAnd && (a == flag(false) || c == flag(false)) { return flag(false) }
+        if op is .BitOr && (a == flag(true) || c == flag(true)) { return flag(true) }
+    }
+    .Any
+}
+
+/// Learns the value of baked constant node `id`, of type `ty`.
+priv fn bake(w: Whole, mut x: Facts, id: u32, ty: u32) -> Val {
+    let first = !x.baked.contains(id); x.baked.insert(id)
+    match w.m.baked[id.to_u64()] {
+        .Unit => .Bits { v: 0 }, .Bool { value } => flag(value), .Scalar { bits, .. } => .Bits { v: bits }
+        .Str => .Any
+        .Struct { def, fields } => {
+            if !first { return .Any }
+            let fs = fields_of(w, def)
+            for i in 0..fs.len() { for g in fields { if g.name == fs[i].name { let v = bake(w, mut x, g.value, fs[i].ty); grow_field(mut x, slot_key(def, PLAIN, i), v) } } }
+            .Any
+        }
+        .Enum { def, variant, fields } => {
+            let vs = variants_of(w, def)
+            for c in 0..vs.len() {
+                if vs[c].name != variant { continue }
+                make(mut x, def, c.to_u32())
+                if first { for i in 0..vs[c].fields.len() { for g in fields { if g.name == vs[c].fields[i].name { let v = bake(w, mut x, g.value, vs[c].fields[i].ty); grow_field(mut x, slot_key(def, c, i), v) } } } }
+                return .Case { v: c.to_u32() }
+            }
+            open(w, mut x, ty); .Any
+        }
+        .Tuple { items } | .Array { items } => {
+            let elem: Vec<u32> = match w.m.types[ty.to_u64()] { .Tuple { items: ts } => ts.clone(), .Array { elem, .. } | .Slice { elem } | .Buf { elem } => [elem], _ => { open(w, mut x, ty); return .Any } }
+            if first { for i in 0..items.len() { let _ = bake(w, mut x, items[i], elem[if elem.len() == 1 { 0 } else { i }]) } }
+            .Any
+        }
+        _ => { open(w, mut x, ty); .Any }
+    }
+}
+
+priv fn constant(w: Whole, mut x: Facts, def: u32) -> Val {
+    let row = w.t.consts.get_cloned(def) ?? return .Any
+    let c = w.m.consts[row].clone()
+    let id: Option<u32> = match c.baked { .Some(.Value { value }) => .Some(value), _ => c.value }
+    match id { .Some(v) => bake(w, mut x, v, c.ty), .None => { enter(mut x, w.m.functions.len() + row); x.rets[w.m.functions.len() + row] } }
+}
+
+/// Calls `callee`, which may change what its `mut` arguments name.
+priv fn invoke(w: Whole, mut x: Facts, b: u64, f: compiler.BirFunction, dst: u32, callee: u32, args: Vec<compiler.BirCallArg>) -> Val {
+    let known = w.t.fns.get_cloned(callee)
+    let to = known ?? w.opaque.len()
+    if known is .None || w.opaque[to] {
+        open(w, mut x, f.reg_types[dst.to_u64()])
+        for a in args { if a is .ByPlace { place: p, .. } { put_place(w, mut x, b, f, p, .Any) } }
+        if known is .Some(_) { for p in w.m.functions[to].function.params { open(w, mut x, p.ty) } }
+        return .Any
+    }
+    enter(mut x, to)
+    let ps = w.m.functions[to].function.params.clone()
+    for i in 0..args.len() {
+        if i >= ps.len() { break }
+        match args[i] {
+            .ByValue { reg: r, .. } => { let v = x.regs[b][r.to_u64()]; grow_slot(mut x, to, ps[i].slot, v) }
+            .ByPlace { place: p, .. } => {
+                let v = held(w, x, b, f, p); grow_slot(mut x, to, ps[i].slot, v)
+                if ps[i].convention is .Inout { let back = x.slots[to][ps[i].slot.to_u64()]; put_place(w, mut x, b, f, p, back) }
+            }
+        }
+    }
+    x.rets[to]
+}
+
+/// Whether `op` only passes on values that were made elsewhere.
+priv fn passes(op: compiler.BirOp) -> bool {
+    op is .BufGet | .BufPop | .BufNew | .BufFilled | .BufSlice | .SliceSub | .MakeArrayRepeat | .MakeTuple | .LendPlace | .RtBindBorrow | .BlackBox | .ArenaAllocSlice
+        | .ArenaEmptySlice | .RtSliceFromParts | .RtBufFromParts | .CallFn | .MakeFn | .MakeStackFn | .Cast | .Binary | .Unary | .CellLoad
+}
+
+priv fn learn(w: Whole, mut x: Facts, b: u64, f: compiler.BirFunction, op: compiler.BirOp) {
+    let v: Option<(u32, Val)> = match op {
+        .Const { dst, value } => .Some((dst, match value { .Unit => .Bits { v: 0 }, .Bool { value: on } => flag(on), .Scalar { bits, .. } => .Bits { v: bits } }))
+        .Copy { dst, src } => .Some((dst, x.regs[b][src.to_u64()]))
+        .Unary { dst, op: .BoolNot, src, .. } => .Some((dst, match x.regs[b][src.to_u64()] { .Bits { v } => flag(v == 0), other => other }))
+        .Binary { dst, operand_ty, op: o, lhs, rhs } => .Some((dst, weigh(w, x, b, o, operand_ty, lhs, rhs)))
+        .MakeStruct { dst, struct_hash, fields } => {
+            for i in 0..fields.len() { let v = x.regs[b][fields[i].to_u64()]; grow_field(mut x, slot_key(struct_hash, PLAIN, i), v) }
+            .Some((dst, .Any))
+        }
+        .MakeEnum { dst, enum_hash, variant_idx, fields } | .ConstructRec { dst, enum_hash, variant_idx, fields } => {
+            make(mut x, enum_hash, variant_idx)
+            for i in 0..fields.len() { let v = x.regs[b][fields[i].to_u64()]; grow_field(mut x, slot_key(enum_hash, variant_idx.to_u64(), i), v) }
+            .Some((dst, .Case { v: variant_idx }))
+        }
+        .ExtractField { dst, base_ty, field_idx, .. } => .Some((dst, match w.m.types[base_ty.to_u64()] { .Struct { def } => x.fields.get_cloned(slot_key(def, PLAIN, field_idx)) ?? .Never, _ => .Any }))
+        .ExtractEnumField { dst, enum_hash, variant_idx, field_idx, .. } | .TakeRec { dst, enum_hash, variant_idx, field_idx, .. } => .Some((dst, x.fields.get_cloned(slot_key(enum_hash, variant_idx.to_u64(), field_idx)) ?? .Never))
+        .ExtractEnumTag { dst, enum_hash, src } => { x.tags[b][dst.to_u64()] = enum_hash.to_u64() + 1; .Some((dst, tag_of(w, x, enum_hash, x.regs[b][src.to_u64()]))) }
+        .ReadRecTag { dst, enum_hash, place: p } => { x.tags[b][dst.to_u64()] = enum_hash.to_u64() + 1; .Some((dst, tag_of(w, x, enum_hash, held(w, x, b, f, p)))) }
+        .LoadPlace { dst, place: p } => .Some((dst, held(w, x, b, f, p)))
+        .TakeSlot { dst, slot } => .Some((dst, x.slots[b][slot.to_u64()]))
+        .StorePlace { place: p, src } => { let v = x.regs[b][src.to_u64()]; put_place(w, mut x, b, f, p, v); .None }
+        .SwapPlaces { a, b: c } => {
+            let (va, vc) = (held(w, x, b, f, a), held(w, x, b, f, c))
+            put_place(w, mut x, b, f, a, vc); put_place(w, mut x, b, f, c, va)
+            .None
+        }
+        .LoadConstDef { dst, def_hash } => .Some((dst, constant(w, mut x, def_hash)))
+        .Call { dst, callee, args } => .Some((dst, invoke(w, mut x, b, f, dst, callee, args)))
+        _ => {
+            match op {
+                .BufLen { source: .Const { def, .. }, .. } | .BufGet { source: .Const { def, .. }, .. } => { let _ = constant(w, mut x, def) }
+                .MakeFn { code, .. } | .MakeStackFn { code, .. } => {
+                    let to = w.t.fns.get_cloned(code) ?? w.opaque.len()
+                    if to < w.opaque.len() {
+                        enter(mut x, to)
+                        for p in w.m.functions[to].function.params { grow_slot(mut x, to, p.slot, .Any) }
+                    }
+                }
+                .BufPushWithinCap { enum_hash, .. } => { make(mut x, enum_hash, 0); make(mut x, enum_hash, 1); for v in 0..2 { grow_field(mut x, slot_key(enum_hash, v, 0), .Any) } }
+                _ => ()
+            }
+            let hit: Vec<compiler.BirPlace> = []
+            let _ = compiler.any_op_place(op, { p, how => { if !(how is .Read | .Call { convention: .Read | .Move } | .StackCapture { convention: .Read | .Move }) { hit.push(p.clone()) }; false } })
+            for p in hit { put_place(w, mut x, b, f, p, .Any) }
+            let (d1, d2) = compiler.op_defs(op)
+            for d in [d1, d2] {
+                let r = d ?? continue
+                if !passes(op) && !(op is .BufPushWithinCap) { open(w, mut x, f.reg_types[r.to_u64()]) }
+                grow_reg(mut x, b, r, .Any)
+            }
+            .None
+        }
+    }
+    if v is .Some((dst, now)) { grow_reg(mut x, b, dst, now) }
+}
+
+/// The blocks `term` may go to.
+priv fn goes(w: Whole, x: Facts, b: u64, term: compiler.BirTerminator) -> Vec<u32> {
+    match term {
+        .Jump { target } => [target]
+        .Branch { cond, then_bb, else_bb, .. } => match x.regs[b][cond.to_u64()] { .Never => [], .Bits { v } => [if v != 0 { then_bb } else { else_bb }], _ => [then_bb, else_bb] }
+        .Switch { discr, cases, default_bb, .. } => match x.regs[b][discr.to_u64()] {
+            .Never => []
+            .Bits { v } => { for c in cases { if c.case == v { return [c.block] } }; [default_bb] }
+            _ => {
+                let e = x.tags[b][discr.to_u64()]
+                if e == 0 { return compiler.successors(term) }
+                let out: Vec<u32> = []; let named: Set<u64> = Set.new(); let def = (e - 1).to_u32()
+                for c in cases { named.insert(c.case); if x.made.contains(case_key(def, c.case.to_u32())) { out.push(c.block) } }
+                let n = variants_of(w, def).len()
+                for v in 0..n { if !named.contains(v) && x.made.contains(case_key(def, v.to_u32())) { out.push(default_bb); break } }
+                out
+            }
+        }
+        _ => []
+    }
+}
+
+priv fn block_at(f: compiler.BirFunction, id: u32) -> u64 {
+    if id.to_u64() < f.blocks.len() && f.blocks[id.to_u64()].id == id { return id.to_u64() }
+    for i in 0..f.blocks.len() { if f.blocks[i].id == id { return i } }
+    0
+}
+
+/// `m` with every block that never runs taken out, and every value that is always the same written
+/// as that constant. `opaque` functions have a JavaScript body, so what they do is not in `m`.
+pub fn known_program(m: compiler.BirModule, t: Tables, roots: Vec<u32>, opaque: Vec<bool>) -> compiler.BirModule {
+    let w = Whole { m: m.clone(), t: t.clone(), opaque: opaque.clone() }
+    let bodies = [f.function.clone() for f in m.functions]
+    for c in m.consts { bodies.push(c.init_fn.clone()) }
+    let n = bodies.len()
+    let x = Facts {
+        made: Set.new(), fields: Map.new(), regs: [Vec.filled(f.reg_types.len(), Val.Never) for f in bodies], slots: [Vec.filled(f.slots.len(), Val.Never) for f in bodies]
+        rets: Vec.filled(n, Val.Never), run: [Vec.filled(f.blocks.len(), false) for f in bodies], tags: [Vec.filled(f.reg_types.len(), 0u64) for f in bodies]
+        open: Set.new(), live: Vec.filled(n, false), baked: Set.new(), more: true
+    }
+    for r in roots {
+        let b = t.fns.get_cloned(r) ?? continue
+        enter(mut x, b)
+        for p in bodies[b].params { open(w, mut x, p.ty); grow_slot(mut x, b, p.slot, .Any) }
+    }
+    while x.more {
+        x.more = false
+        for b in 0..n {
+            if !x.live[b] || bodies[b].blocks.len() == 0 { continue }
+            x.run[b][0] = true
+            for i in 0..bodies[b].blocks.len() {
+                if !x.run[b][i] { continue }
+                for op in bodies[b].blocks[i].insts { learn(w, mut x, b, bodies[b], op.op) }
+                for s in goes(w, x, b, bodies[b].blocks[i].term) { let j = block_at(bodies[b], s); if !x.run[b][j] { x.run[b][j] = true; x.more = true } }
+                if bodies[b].blocks[i].term is .Return { value, .. } { let now = join(x.rets[b], x.regs[b][value.to_u64()]); if now != x.rets[b] { x.rets[b] = now; x.more = true } }
+            }
+        }
+    }
+    let out = m.clone()
+    for b in 0..n {
+        if !x.live[b] { continue }
+        let f = settled(w, x, b, bodies[b])
+        if b < m.functions.len() { out.functions[b].function = f } else { out.consts[b - m.functions.len()].init_fn = f }
+    }
+    out
+}
+
+priv fn settled(w: Whole, x: Facts, b: u64, f: compiler.BirFunction) -> compiler.BirFunction {
+    let g = f.clone(); g.blocks = []
+    for i in 0..f.blocks.len() {
+        if !x.run[b][i] { continue }
+        let k = f.blocks[i].clone(); k.insts = []
+        for inst in f.blocks[i].insts {
+            let (d, _) = compiler.op_defs(inst.op)
+            let lit: Option<compiler.BirOp> = match d {
+                .None => .None
+                .Some(r) => match (x.regs[b][r.to_u64()], w.m.types[f.reg_types[r.to_u64()].to_u64()]) {
+                    (.Bits { v }, .Bool) => .Some(.Const { dst: r, value: .Bool { value: v != 0 } })
+                    (.Bits { v }, .Scalar { scalar }) => .Some(.Const { dst: r, value: .Scalar { scalar, bits: v } })
+                    (.Case { v }, .Enum { def }) if variants_of(w, def)[v.to_u64()].fields.len() == 0 => .Some(.MakeEnum { dst: r, enum_hash: def, variant_idx: v, fields: [] })
+                    _ => .None
+                }
+            }
+            if lit is .Some(c) && !(inst.op is .Const | .MakeEnum | .ConstructRec) {
+                if inst.op is .LoadPlace | .TakeSlot | .ExtractField | .ExtractEnumField | .ExtractEnumTag | .ReadRecTag | .Copy | .Binary | .Unary | .LoadConstDef {
+                    let one = inst.clone(); one.op = c.clone(); k.insts.push(one)
+                    continue
+                }
+                if inst.op is .Call { dst, callee, args } {
+                    let spare = g.reg_types.len().to_u32(); g.reg_types.push(f.reg_types[dst.to_u64()])
+                    let one = inst.clone(); one.op = .Call { dst: spare, callee, args: args.clone() }; k.insts.push(one)
+                    let two = inst.clone(); two.op = c.clone(); k.insts.push(two)
+                    continue
+                }
+            }
+            k.insts.push(inst.clone())
+        }
+        let to = goes(w, x, b, f.blocks[i].term)
+        k.term = match f.blocks[i].term.clone() {
+            .Branch { cond, then_bb, else_bb, weights } => if to.len() == 0 { .Trap { kind: .AssertionFailed, origin: .None } } else if to.len() == 1 { .Jump { target: to[0] } } else { .Branch { cond, then_bb, else_bb, weights } }
+            .Switch { discr, discr_ty, cases, default_bb } => {
+                let left = [c for c in cases if x.run[b][block_at(f, c.block)] && to.contains(c.block)]
+                if to.len() == 0 { .Trap { kind: .AssertionFailed, origin: .None } }
+                else if left.len() == 0 { .Jump { target: default_bb } }
+                else if to.contains(default_bb) { .Switch { discr, discr_ty, cases: left, default_bb } }
+                else { let last = left[left.len() - 1].block; .Switch { discr, discr_ty, cases: [left[c] for c in 0..left.len() - 1], default_bb: last } }
+            }
+            other => other
+        }
+        g.blocks.push(k)
+    }
+    g
+}

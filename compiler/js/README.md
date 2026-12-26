@@ -38,10 +38,13 @@ the emitter puts the source's shape back:
 - `slots.blood`: a slot stored once is a `const`, or only another name for its value.
 - `shape.blood`: `if`, `switch`, `while`, `&&`, `||` and `? :` from the block graph. A labelled block
   is left only where the graph does not nest.
+- `known.blood`: an enum variant nobody makes, or a field or parameter that is always one constant,
+  decides branches for the whole program. A program that only asks for HTML loses the ANSI renderer.
 - `pack.blood`: functions with equal text are written once, and so is only the runtime that is used.
-- A table of bytes is written as a string where that is shorter.
+- A table of numbers is written as a string where that is shorter: the bytes, the steps between
+  numbers, or the runs of one number.
 
-The Markdown example is then 589 KB, or 335 KB after terser. About a third of that is tables.
+The Markdown example is then 410 KB, or 228 KB after terser. Of that, 30 KB is the document it renders.
 
 ## Limits
 

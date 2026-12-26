@@ -273,6 +273,11 @@ priv fn baked(m: compiler.BirModule, mut k: Mod, id: u32, ty: u32) -> Option<str
                 let text = "bytes(${byte_lit(raw)})"
                 if raw.len() == vals.len() && text.len() < table.len() { table = text }
             }
+            if vals.len() >= 16 && m.types[elem.to_u64()] is .Scalar { scalar: .U8 | .U16 | .U32 | .U64 } {
+                let nums: Vec<u64> = []
+                for x in items { if m.baked[x.to_u64()] is .Scalar { bits, .. } { nums.push(bits) } }
+                if nums.len() == vals.len() && packed(nums) is .Some(text) && text.len() < table.len() { table = text }
+            }
             .Some(if node(m, ty) is .Slice { "whole($table)" } else { table })
         }
         _ => .None
@@ -285,7 +290,9 @@ pub fn emit(m: compiler.BirModule) -> Program { emit_from(m, [m.entry], []) }
 /// A program that runs each test of `tests` (a definition and its title) and reports every verdict.
 pub fn emit_tests(m: compiler.BirModule, tests: Vec<(u32, str)>) -> Program { emit_from(m, [t.0 for t in tests], tests) }
 
-priv fn emit_from(m: compiler.BirModule, roots: Vec<u32>, tests: Vec<(u32, str)>) -> Program {
+priv fn emit_from(whole: compiler.BirModule, roots: Vec<u32>, tests: Vec<(u32, str)>) -> Program {
+    let t = tables_of(whole)
+    let m = known_program(whole, t, roots, [js_body(name_of(t, f.def)) is .Some(_) for f in whole.functions])
     let k = Mod { t: tables_of(m), changed: Set.new(), shareable: Map.new(), fn_names: Map.new(), const_names: Map.new(), outs: Map.new(), taken: Set.new(), copiers: Map.new(), copy_work: [], gaps: Map.new() }
     let (fns, consts) = reach(m, k.t, roots, { n => js_body(n) is .Some(_) })
     let used: Set<str> = Set.new()

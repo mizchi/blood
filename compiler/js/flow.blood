@@ -1,0 +1,102 @@
+/// Control flow: which blocks become loops and labelled blocks. This is the dominator-tree walk of
+/// Ramsey's "Beyond Relooper" (2022); a graph it cannot nest is reported, never guessed at.
+namespace blood.js
+
+pub struct Flow {
+    /// Reverse postorder number of each block, `None` when unreachable.
+    pub at: Vec<Option<u64>>,
+    /// Dominator-tree children of each block that more than one forward edge enters, last first.
+    pub joins: Vec<Vec<u64>>,
+    pub is_join: Vec<bool>,
+    pub is_loop: Vec<bool>,
+    pub nests: bool,
+}
+
+pub fn flow_of(f: compiler.BirFunction) -> Flow {
+    let n = f.blocks.len()
+    let row: Map<u32, u64> = Map.new()
+    for i in 0..n { row.insert(f.blocks[i].id, i) }
+    let succs: Vec<Vec<u64>> = []
+    for b in f.blocks {
+        let ids: Vec<u32> = []
+        compiler.term_push_succs(b.term, mut ids)
+        succs.push([row.get_cloned(id) ?? 0 for id in ids])
+    }
+    // Depth-first postorder with an explicit stack of (block, next successor).
+    let post: Vec<u64> = []
+    let seen = Vec.filled(n, false)
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    if n > 0 { seen[0] = true }
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let (b, i) = stack[top]
+        if i < succs[b].len() {
+            stack[top] = (b, i + 1)
+            let s = succs[b][i]
+            if !seen[s] { seen[s] = true; stack.push((s, 0)) }
+        } else {
+            post.push(b)
+            stack.truncate(top)
+        }
+    }
+    let order = [post[post.len() - 1 - i] for i in 0..post.len()]
+    let at: Vec<Option<u64>> = Vec.filled(n, .None)
+    for i in 0..order.len() { at[order[i]] = .Some(i) }
+    let preds: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for b in order { for s in succs[b] { if !preds[s].contains(b) { preds[s].push(b) } } }
+    // Immediate dominators by rpo number (Cooper, Harvey, Kennedy).
+    let idom: Vec<u64> = Vec.filled(order.len(), std.u64.MAX)
+    if order.len() > 0 { idom[0] = 0 }
+    let moved = true
+    while moved {
+        moved = false
+        for i in 1..order.len() {
+            let best = std.u64.MAX
+            for p in preds[order[i]] {
+                let pi = at[p] ?? continue
+                if idom[pi] == std.u64.MAX { continue }
+                best = if best == std.u64.MAX { pi } else { meet(idom, best, pi) }
+            }
+            if best != idom[i] { idom[i] = best; moved = true }
+        }
+    }
+    let is_join = Vec.filled(n, false)
+    let is_loop = Vec.filled(n, false)
+    let joins: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let nests = true
+    for i in 0..order.len() {
+        let b = order[i]
+        let forward: u64 = 0
+        for p in preds[b] {
+            let pi = at[p] ?? continue
+            if pi < i { forward += 1 } else {
+                is_loop[b] = true
+                if !dominates(idom, i, pi) { nests = false }
+            }
+        }
+        // One block may name a successor twice (two switch cases); it still needs a label to jump to.
+        for p in preds[b] {
+            let times: u64 = 0
+            for s in succs[p] { if s == b { times += 1 } }
+            if times > 1 { forward += 1 }
+        }
+        is_join[b] = forward > 1
+    }
+    for j in 0..order.len() {
+        let i = order.len() - 1 - j
+        if i > 0 && is_join[order[i]] { joins[order[idom[i]]].push(order[i]) }
+    }
+    Flow { at, joins, is_join, is_loop, nests }
+}
+
+priv fn meet(idom: Vec<u64>, a: u64, b: u64) -> u64 {
+    let x = a; let y = b
+    while x != y { if x > y { x = idom[x] } else { y = idom[y] } }
+    x
+}
+
+priv fn dominates(idom: Vec<u64>, a: u64, b: u64) -> bool {
+    let x = b
+    while x > a { x = idom[x] }
+    x == a
+}

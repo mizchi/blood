@@ -1,0 +1,175 @@
+/// How Blood types become JavaScript values, and which of them may be shared instead of copied.
+///
+/// `str` is a JavaScript string with one UTF-8 byte per character, a struct is an object, an array
+/// or `buf` is an array, a slice is `Slice { a, o, n }`, a fieldless enum is its tag, and any other
+/// enum is `{ $: tag, field.. }`. A 64-bit integer is a number while it fits 53 bits, else a BigInt.
+namespace blood.js
+
+/// One module being emitted: its tables, what its functions change in place, and what it lacked.
+pub struct Mod {
+    pub t: Tables,
+    /// `ty_key` of every type some reached body changes in place.
+    pub changed: Set<str>,
+    pub shareable: Map<u32, bool>,
+    pub fn_names: Map<u32, str>,
+    pub const_names: Map<u32, str>,
+    /// Which parameters of a function write their whole caller place back, by function.
+    pub outs: Map<u32, Vec<bool>>,
+    /// Functions a closure names, which every indirect caller must be able to call one way.
+    pub taken: Set<u32>,
+    pub copiers: Map<str, u32>,
+    pub copy_work: Vec<u32>,
+    pub gaps: Map<str, u64>,
+}
+
+pub fn node(m: compiler.BirModule, ty: u32) -> compiler.BirTypeNode { m.types[ty.to_u64()].clone() }
+
+pub fn gap(mut k: Mod, what: str) -> str {
+    k.gaps.insert(what.clone(), (k.gaps.get_cloned(what) ?? 0) + 1)
+    "gap(\"$what\")"
+}
+
+/// One text per distinct type, equal for two table rows that spell the same type.
+pub fn ty_key(m: compiler.BirModule, ty: u32) -> str {
+    match m.types[ty.to_u64()] {
+        .Unit => "()"
+        .Bool => "b"
+        .Scalar { scalar } => "n${compiler.scalar_tag(scalar)}"
+        .Struct { def } => "S$def"
+        .Enum { def } => "E$def"
+        .Tuple { items } => {
+            let s = "("
+            for i in items { s.push("${ty_key(m, i)},") }
+            s.push(")")
+            s
+        }
+        .Array { elem, len } => "[${ty_key(m, elem)};$len]"
+        .Slice { elem } => "[${ty_key(m, elem)}]"
+        .Str => "s"
+        .Buf { elem } => "B${ty_key(m, elem)}"
+        .View { elem } => "&${ty_key(m, elem)}"
+        .Mut { elem } => "*${ty_key(m, elem)}"
+        .Simd { lane, width } => "V${compiler.scalar_tag(lane)}x$width"
+        .Fn | .Closure => "f"
+        .RuntimeCell => "c"
+    }
+}
+
+/// The types held inside a value of `ty`.
+priv fn parts(m: compiler.BirModule, t: Tables, ty: u32) -> Vec<u32> {
+    match m.types[ty.to_u64()] {
+        .Struct { def } => match t.structs.get_cloned(def) { .Some(r) => [f.ty for f in m.structs[r].fields], .None => [] }
+        .Enum { def } => match t.enums.get_cloned(def) {
+            .Some(r) => {
+                let out: Vec<u32> = []
+                for v in m.enums[r].variants { for f in v.fields { out.push(f.ty) } }
+                out
+            }
+            .None => []
+        }
+        .Tuple { items } => items.clone()
+        .Array { elem, .. } | .Buf { elem } => [elem]
+        _ => []
+    }
+}
+
+/// Whether two names may hold the same JavaScript object of `ty` with neither seeing a change by
+/// the other: no reached body changes the type, or any type inside it, in place.
+pub fn shareable(m: compiler.BirModule, mut k: Mod, ty: u32) -> bool {
+    if k.shareable.get_cloned(ty) is .Some(yes) { return yes }
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [ty]
+    let yes = true
+    while yes && work.len() > 0 {
+        let at = work.pop() catch { std.NotFound { .. } => break }
+        if seen.contains(at) { continue }
+        seen.insert(at)
+        if k.changed.contains(ty_key(m, at)) { yes = false }
+        for p in parts(m, k.t, at) { work.push(p) }
+    }
+    k.shareable.insert(ty, yes)
+    yes
+}
+
+/// An expression for an independent copy of `x`.
+pub fn copied(m: compiler.BirModule, mut k: Mod, ty: u32, x: str) -> str {
+    if !(node(m, ty) is .Struct { .. } | .Tuple { .. } | .Array { .. } | .Buf { .. } | .Enum { .. }) || shareable(m, mut k, ty) { return x.clone() }
+    let key = ty_key(m, ty)
+    if !k.copiers.contains(key) { k.copiers.insert(key.clone(), ty); k.copy_work.push(ty) }
+    "copy_${k.copiers.get_cloned(key) ?? ty}($x)"
+}
+
+pub fn ident(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        out.push(if ok { name[i..i + 1] } else { "_" })
+    }
+    if out.len() == 0 || (out.byte(0) >= '0' && out.byte(0) <= '9') { "_$out" } else { out }
+}
+
+/// Property name of field `i` of `fields`. Tuple-like fields are numbered.
+pub fn field_key(fields: Vec<compiler.BirField>, i: u64) -> str {
+    let name = ident(fields[i].name)
+    if name == "__proto__" { "_proto" } else { name }
+}
+
+pub fn enum_is_tag(e: compiler.BirEnumDef) -> bool {
+    for v in e.variants { if v.fields.len() > 0 { return false } }
+    true
+}
+
+pub fn struct_def(m: compiler.BirModule, k: Mod, def: u32) -> Option<compiler.BirStructDef> {
+    match k.t.structs.get_cloned(def) { .Some(r) => .Some(m.structs[r].clone()), .None => .None }
+}
+pub fn enum_def(m: compiler.BirModule, k: Mod, def: u32) -> Option<compiler.BirEnumDef> {
+    match k.t.enums.get_cloned(def) { .Some(r) => .Some(m.enums[r].clone()), .None => .None }
+}
+
+/// `{ a: x, b: y }`.
+pub fn struct_lit(s: compiler.BirStructDef, vals: Vec<str>) -> str {
+    if vals.len() == 0 { return "{}" }
+    let out = "{ "
+    for i in 0..vals.len() { out.push("${if i > 0 { ", " } else { "" }}${field_key(s.fields, i)}: ${vals[i]}") }
+    out.push(" }")
+    out
+}
+
+pub fn tuple_lit(vals: Vec<str>) -> str {
+    let out = "{ "
+    for i in 0..vals.len() { out.push("${if i > 0 { ", " } else { "" }}_$i: ${vals[i]}") }
+    out.push(" }")
+    out
+}
+
+pub fn enum_lit(e: compiler.BirEnumDef, variant: u32, vals: Vec<str>) -> str {
+    if enum_is_tag(e) { return "$variant" }
+    let out = "{ $$: $variant"
+    for i in 0..vals.len() { out.push(", ${field_key(e.variants[variant.to_u64()].fields, i)}: ${vals[i]}") }
+    out.push(" }")
+    out
+}
+
+/// The body of `copy_N` for `ty`.
+pub fn copier(m: compiler.BirModule, mut k: Mod, ty: u32) -> str {
+    match node(m, ty) {
+        .Struct { def } => {
+            let .Some(s) = struct_def(m, k, def) else { return gap(mut k, "copy of an unknown struct") }
+            struct_lit(s, [copied(m, mut k, s.fields[i].ty, "v.${field_key(s.fields, i)}") for i in 0..s.fields.len()])
+        }
+        .Tuple { items } => tuple_lit([copied(m, mut k, items[i], "v._$i") for i in 0..items.len()])
+        .Array { elem, .. } | .Buf { elem } => if shareable(m, mut k, elem) { "v.slice()" } else { "v.map((v) => ${copied(m, mut k, elem, "v")})" }
+        .Enum { def } => {
+            let .Some(e) = enum_def(m, k, def) else { return gap(mut k, "copy of an unknown enum") }
+            let out = ""
+            for i in 0..e.variants.len() {
+                let fs = e.variants[i].fields
+                out.push("v.$$ === $i ? ${enum_lit(e, i.to_u32(), [copied(m, mut k, fs[j].ty, "v.${field_key(fs, j)}") for j in 0..fs.len()])} : ")
+            }
+            out.push("v")
+            out
+        }
+        _ => "v"
+    }
+}

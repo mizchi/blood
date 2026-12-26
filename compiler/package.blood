@@ -27,6 +27,7 @@ Package {
         Batch { name: "codec", include: ["compiler/codec/*.blood"], exclude: ["compiler/codec/tests/*_tests.blood", "compiler/*_tests.blood"] }
         Batch { name: "ingest-lineage", include: ["compiler/ingest/lineage.blood"] }
         Batch { name: "eval", include: ["compiler/eval/*.blood"], exclude: ["compiler/*_tests.blood"] }
+        Batch { name: "js", include: ["compiler/js/*.blood"], exclude: ["compiler/js/*_tests.blood"] }
         Batch { name: "sig", include: ["compiler/check/sig*.blood"], exclude: ["compiler/*_tests.blood"] }
         Batch { name: "parse", include: ["compiler/syntax/parse*.blood"], exclude: ["compiler/*_tests.blood", "compiler/*_spec.blood"] }
         Batch { name: "print", include: ["compiler/print/*.blood"], exclude: ["compiler/*_tests.blood"] }

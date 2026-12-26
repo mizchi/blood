@@ -401,6 +401,7 @@ pub fn selected_test_binary(mut disk: blood.drive_core.Disk, move prog: blood.qu
     if t.target != blood.drive_core.host_target_triple() || !matches_selected_test(prog, t) || selected_test_vm_only(t) || t.engine is .Auto | .Vm {
         fail blood.drive_core.build_fault_word(.Lower, t.name, "invalid selected native dispatch", .Emit)
     }
+    blood.emit.dump_test_bir(mut disk, prog)
     let parsed_target = try { blood.drive_core.Target.parse_or_host(t.target)? } catch {
         blood.drive_core.TargetInvalid.Unrecognized { text } => fail blood.drive_core.build_fault_word(.Lower, t.name, blood.drive_core.unrecognized_target_message(text), .Emit)
     }

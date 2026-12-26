@@ -1,0 +1,287 @@
+/// The JavaScript every emitted program starts with, and the std functions it answers itself.
+namespace blood.js
+
+/// The runtime function that stands in for std function `name`, where one does. These are the
+/// functions std writes for a processor (vector lanes, raw words) or for an operating system.
+pub fn js_body(name: str) -> Option<str> {
+    let hash = std.text.find(name, "#") ?? name.len()
+    match name[..hash] {
+        "std.text.push_u64" => .Some("pushint")
+        "std.text.push_i64" => .Some("pushint")
+        "std.rt.rt_clock_ns" => .Some("clockns")
+        "std.rt.str_with_capacity" => .Some("emptystr")
+        "std.rt.str_clear" | "std.rt.str_zeroize" => .Some("clearstr")
+        "std.rt.str_reserve" => .Some("samestr")
+        "std.rt.str_cap" => .Some("strcap")
+        "std.rt.str_equal" => .Some("samestrs")
+        "std.write_posix_all" => .Some("writeall")
+        "std.bytes.find_non_ascii" => .Some("findnonascii")
+        _ => .None
+    }
+}
+
+pub const RUNTIME: str = r#"'use strict';
+// Values a call hands back through its `mut` parameters.
+let o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15;
+const TRAPS = ['integer_overflow', 'division_by_zero', 'shift_out_of_bounds', 'bounds_check', 'requires_violation', 'ensures_violation',
+  'arena_out_of_memory', 'step_budget_exceeded', 'assertion_failed', 'utf8_boundary', 'heap_budget_exceeded'];
+class Trap extends Error { constructor(kind) { super(TRAPS[kind] ?? 'trap ' + kind); this.kind = kind; } }
+class Gap extends Error {}
+// Where an atomic lives. It is no number: code that computes with one wants raw memory.
+class Addr { constructor(o, k) { this.o = o; this.k = k; } [Symbol.toPrimitive]() { gap('arithmetic on an address'); } }
+function trap(kind) { throw new Trap(kind); }
+function gap(what) { throw new Gap('no JavaScript for ' + what); }
+function once(f) { return f.value ?? (f.value = f()); }
+
+// 32 bits and fewer: a number in range.
+function i8(x) { if (x << 24 >> 24 !== x) trap(0); return x | 0; }
+function i16(x) { if (x << 16 >> 16 !== x) trap(0); return x | 0; }
+function i32(x) { if ((x | 0) !== x) trap(0); return x | 0; }
+function u8(x) { if ((x & 255) !== x) trap(0); return x; }
+function u16(x) { if ((x & 65535) !== x) trap(0); return x; }
+function u32(x) { if (x >>> 0 !== x) trap(0); return x; }
+function nonzero(b) { if (b === 0) trap(1); return b; }
+function inwidth(n, w) { if (n >= w) trap(2); return n; }
+function divs(a, b, min) { if (b === 0) trap(1); if (b === -1 && a === -min) trap(0); return a / b | 0; }
+function rems(a, b, min) { if (b === 0) trap(1); if (b === -1 && a === -min) trap(0); return a % b | 0; }
+function rotl(a, n, w) { n %= w; return n === 0 ? a : a << n | a >>> (w - n); }
+function mulhiu32(a, b) { return Number(BigInt(a) * BigInt(b) >> 32n); }
+function ctz(a, w) { return a === 0 ? w : 31 - Math.clz32(a & -a); }
+function clz(a, w) { return Math.clz32(w === 32 ? a : a & (1 << w) - 1) - (32 - w); }
+function popcount(a, w) { if (w < 32) a &= (1 << w) - 1; let n = 0; for (a >>>= 0; a !== 0; a = (a & a - 1) >>> 0) n++; return n; }
+function swap32(a) { return a >>> 24 | a >>> 8 & 0xff00 | (a & 0xff00) << 8 | a << 24; }
+
+// 64 bits: a number up to MAX in magnitude, a BigInt past it, so equal values are always ===.
+const MAX = 9007199254740991, MAXN = 9007199254740991n, U64 = 0xffffffffffffffffn, I64 = 0x7fffffffffffffffn;
+const POW = Array.from({ length: 64 }, (_, i) => 2 ** i);
+function num(b) { return b <= MAXN && b >= -MAXN ? Number(b) : b; }
+function wrapu(b) { return num(BigInt.asUintN(64, b)); }
+function wrapi(b) { return num(BigInt.asIntN(64, b)); }
+function inu(b) { if (b < 0n || b > U64) trap(0); return num(b); }
+function ini(b) { if (b < -I64 - 1n || b > I64) trap(0); return num(b); }
+function two(a, b) { return typeof a === 'number' && typeof b === 'number'; }
+function addu64(a, b) { if (two(a, b)) { const r = a + b; if (r <= MAX) return r; } return inu(BigInt(a) + BigInt(b)); }
+function subu64(a, b) { if (two(a, b)) { const r = a - b; if (r < 0) trap(0); return r; } return inu(BigInt(a) - BigInt(b)); }
+function mulu64(a, b) { if (two(a, b)) { const r = a * b; if (r <= MAX) return r; } return inu(BigInt(a) * BigInt(b)); }
+function waddu64(a, b) { if (two(a, b)) { const r = a + b; if (r <= MAX) return r; } return wrapu(BigInt(a) + BigInt(b)); }
+function wsubu64(a, b) { if (two(a, b)) { const r = a - b; if (r >= 0) return r; } return wrapu(BigInt(a) - BigInt(b)); }
+function wmulu64(a, b) { if (two(a, b)) { const r = a * b; if (r <= MAX) return r; } return wrapu(BigInt(a) * BigInt(b)); }
+function mulhiu64(a, b) { return num(BigInt(a) * BigInt(b) >> 64n); }
+function divu64(a, b) { if (b === 0) trap(1); if (two(a, b)) return Math.floor(a / b); return num(BigInt(a) / BigInt(b)); }
+function remu64(a, b) { if (b === 0) trap(1); if (two(a, b)) return a % b; return num(BigInt(a) % BigInt(b)); }
+function near(r) { return r <= MAX && r >= -MAX; }
+function addi64(a, b) { if (two(a, b)) { const r = a + b; if (near(r)) return r; } return ini(BigInt(a) + BigInt(b)); }
+function subi64(a, b) { if (two(a, b)) { const r = a - b; if (near(r)) return r; } return ini(BigInt(a) - BigInt(b)); }
+function muli64(a, b) { if (two(a, b)) { const r = a * b; if (near(r)) return r; } return ini(BigInt(a) * BigInt(b)); }
+function waddi64(a, b) { if (two(a, b)) { const r = a + b; if (near(r)) return r; } return wrapi(BigInt(a) + BigInt(b)); }
+function wsubi64(a, b) { if (two(a, b)) { const r = a - b; if (near(r)) return r; } return wrapi(BigInt(a) - BigInt(b)); }
+function wmuli64(a, b) { if (two(a, b)) { const r = a * b; if (near(r)) return r; } return wrapi(BigInt(a) * BigInt(b)); }
+function divi64(a, b) { if (b === 0) trap(1); if (two(a, b)) return Math.trunc(a / b); return ini(BigInt(a) / BigInt(b)); }
+function remi64(a, b) { if (b === 0) trap(1); if (two(a, b)) return a % b; if (b === -1) ini(-BigInt(a)); return num(BigInt(a) % BigInt(b)); }
+function small(a, b) { return two(a, b) && a >>> 0 === a && b >>> 0 === b; }
+function split(a, b) { return two(a, b) && a >= 0 && b >= 0; }
+function andu64(a, b) { if (small(a, b)) return (a & b) >>> 0; if (split(a, b)) return (a / 4294967296 & b / 4294967296) * 4294967296 + ((a & b) >>> 0); return num(BigInt(a) & BigInt(b)); }
+function oru64(a, b) { if (small(a, b)) return (a | b) >>> 0; if (split(a, b)) return (a / 4294967296 | b / 4294967296) * 4294967296 + ((a | b) >>> 0); return num(BigInt(a) | BigInt(b)); }
+function xoru64(a, b) { if (small(a, b)) return (a ^ b) >>> 0; if (split(a, b)) return (a / 4294967296 ^ b / 4294967296) * 4294967296 + ((a ^ b) >>> 0); return num(BigInt(a) ^ BigInt(b)); }
+const andi64 = andu64, ori64 = oru64, xori64 = xoru64;
+function notu64(a) { return num(U64 - BigInt(a)); }
+function noti64(a) { return typeof a === 'number' ? num(-1n - BigInt(a)) : num(~a); }
+function wshlu64(a, n) { n = Number(andu64(n, 63)); if (typeof a === 'number') { const r = a * POW[n]; if (r <= MAX) return r; } return wrapu(BigInt(a) << BigInt(n)); }
+function wshru64(a, n) { n = Number(andu64(n, 63)); return typeof a === 'number' ? Math.floor(a / POW[n]) : num(a >> BigInt(n)); }
+function wshli64(a, n) { n = Number(andu64(n, 63)); if (typeof a === 'number') { const r = a * POW[n]; if (near(r)) return r; } return wrapi(BigInt(a) << BigInt(n)); }
+function wshri64(a, n) { n = Number(andu64(n, 63)); return typeof a === 'number' ? Math.floor(a / POW[n]) : num(a >> BigInt(n)); }
+function shlu64(a, n) { if (!(n < 64 && n >= 0)) trap(2); return wshlu64(a, n); }
+function shru64(a, n) { if (!(n < 64 && n >= 0)) trap(2); return wshru64(a, n); }
+function shli64(a, n) { if (!(n < 64 && n >= 0)) trap(2); return wshli64(a, n); }
+function shri64(a, n) { if (!(n < 64 && n >= 0)) trap(2); return wshri64(a, n); }
+function rotlu64(a, n) { n = BigInt(n) & 63n; const x = BigInt(a); return wrapu(x << n | x >> 64n - n); }
+function rotli64(a, n) { return wrapi(BigInt(rotlu64(BigInt.asUintN(64, BigInt(a)), BigInt(n) & 63n))); }
+function rotri64(a, n) { return rotli64(a, 64n - (BigInt(n) & 63n)); }
+function clmulu64(a, b) { let r = 0n; a = BigInt(a); for (let y = BigInt(b); y !== 0n; y >>= 1n) { if (y & 1n) r ^= a; a <<= 1n; } return wrapu(r); }
+const clmuli64 = (a, b) => wrapi(BigInt(clmulu64(BigInt.asUintN(64, BigInt(a)), BigInt.asUintN(64, BigInt(b)))));
+function rotru64(a, n) { return rotlu64(a, 64n - (BigInt(n) & 63n)); }
+function bitsu64(a) { return typeof a === 'number' && a >= 0 ? a : wrapu(BigInt(a)); }
+function bitsi64(a) { return typeof a === 'number' ? a : wrapi(a); }
+function low32(a) { return typeof a === 'number' ? a : Number(a & 0xffffffffn); }
+function high32(a) { return typeof a === 'number' ? Math.floor(a / 4294967296) >>> 0 : Number(a >> 32n & 0xffffffffn); }
+function join64(hi, lo) { return hi < 2097152 ? hi * 4294967296 + lo : num(BigInt(hi) << 32n | BigInt(lo)); }
+function ctz64(a) { const lo = low32(a) >>> 0; return lo !== 0 ? ctz(lo, 32) : 32 + ctz(high32(a), 32); }
+function clz64(a) { const hi = high32(a); return hi !== 0 ? Math.clz32(hi) : 32 + Math.clz32(low32(a)); }
+function popcount64(a) { return popcount(low32(a), 32) + popcount(high32(a), 32); }
+function swap64(a) { return join64(swap32(low32(a)) >>> 0, swap32(high32(a)) >>> 0); }
+function addcarry(w, a, b, c) {
+  const r = BigInt(a) + BigInt(b) + (c ? 1n : 0n);
+  return { _0: num(BigInt.asUintN(w, r)), _1: r >> BigInt(w) !== 0n };
+}
+function subborrow(w, a, b, c) {
+  const r = BigInt(a) - BigInt(b) - (c ? 1n : 0n);
+  return { _0: num(BigInt.asUintN(w, r)), _1: r < 0n };
+}
+
+// Floats. A conversion to an integer saturates, and NaN becomes zero.
+const F = new DataView(new ArrayBuffer(8));
+function f64asu64(x) { F.setFloat64(0, x); return num(F.getBigUint64(0)); }
+function f64asi64(x) { F.setFloat64(0, x); return num(F.getBigInt64(0)); }
+function u64asf64(x) { F.setBigUint64(0, BigInt(x)); return F.getFloat64(0); }
+function i64asf64(x) { F.setBigInt64(0, BigInt(x)); return F.getFloat64(0); }
+function f32asu32(x) { F.setFloat32(0, x); return F.getUint32(0); }
+function f32asi32(x) { F.setFloat32(0, x); return F.getInt32(0); }
+function u32asf32(x) { F.setUint32(0, x); return F.getFloat32(0); }
+function i32asf32(x) { F.setInt32(0, x); return F.getFloat32(0); }
+function sat(x, lo, hi) { return x !== x ? 0 : x <= lo ? lo : x >= hi ? hi : Math.trunc(x) + 0; }
+function satu8(x) { return sat(x, 0, 255); }
+function satu16(x) { return sat(x, 0, 65535); }
+function satu32(x) { return sat(x, 0, 4294967295); }
+function sati8(x) { return sat(x, -128, 127); }
+function sati16(x) { return sat(x, -32768, 32767); }
+function sati32(x) { return sat(x, -2147483648, 2147483647); }
+function satu64(x) { return x !== x || x <= 0 ? 0 : x >= 18446744073709551616 ? U64 : num(BigInt(Math.trunc(x))); }
+function sati64(x) { return x !== x ? 0 : x >= 9223372036854775808 ? I64 : x <= -9223372036854775808 ? -I64 - 1n : num(BigInt(Math.trunc(x))); }
+
+// Text: one character per UTF-8 byte.
+function midchar(s, i) { return i < s.length && (s.charCodeAt(i) & 0xc0) === 0x80; }
+function strslice(s, a, b) {
+  if (!(a <= b && b <= s.length)) trap(3);
+  if (midchar(s, a) || midchar(s, b)) trap(9);
+  return s.substring(a, b);
+}
+function strchar(c) {
+  if (c > 0x10ffff || c >= 0xd800 && c <= 0xdfff) c = 0xfffd;
+  if (c < 0x80) return String.fromCharCode(c);
+  if (c < 0x800) return String.fromCharCode(0xc0 | c >> 6, 0x80 | c & 63);
+  if (c < 0x10000) return String.fromCharCode(0xe0 | c >> 12, 0x80 | c >> 6 & 63, 0x80 | c & 63);
+  return String.fromCharCode(0xf0 | c >> 18, 0x80 | c >> 12 & 63, 0x80 | c >> 6 & 63, 0x80 | c & 63);
+}
+function strbytes(a, o, n) {
+  if (!(n <= a.length - o)) trap(3);
+  let s = '';
+  for (let i = 0; i < n; i += 4096) s += String.fromCharCode.apply(null, a.slice(o + i, o + Math.min(n, i + 4096)));
+  return s;
+}
+function strview(x, from, to) { if (!(from <= to && to <= x.length)) trap(3); return strbytes(x, from, to - from); }
+let lastText = '', lastCodes = [];
+function strcodes(s) {
+  if (s === lastText) return lastCodes;
+  const a = new Array(s.length);
+  for (let i = 0; i < a.length; i++) a[i] = s.charCodeAt(i);
+  lastText = s; lastCodes = a;
+  return a;
+}
+
+// Sequences.
+class Slice { constructor(a, o, n) { this.a = a; this.o = o; this.n = n; } }
+function whole(a) { return new Slice(a, 0, a.length); }
+function strspan(s) { return whole(strcodes(s)); }
+function subslice(s, from, to) { if (!(from <= to && to <= s.n)) trap(3); return new Slice(s.a, s.o + from, to - from); }
+function filled(n, x) { const a = []; for (let i = 0; i < n; i++) a.push(x); return a; }
+function growbytes(b, n) { while (b.length < n) b.push(0); }
+// Only a growable buffer may be written past its length, and then only from inside it.
+function copyitems(to, at, from, start, n, grows) {
+  if (!(at <= to.n) || !grows && !(at + n <= to.n) || !(start + n <= from.n)) trap(3);
+  const a = to.a, b = from.a, o = to.o + at, p = from.o + start;
+  if (a === b && p < o) for (let i = n - 1; i >= 0; i--) a[o + i] = b[p + i];
+  else for (let i = 0; i < n; i++) a[o + i] = b[p + i];
+}
+function zero(x) { if (x instanceof Slice) x.a.fill(0, x.o, x.o + x.n); else x.fill(0); }
+function loadle32(a, o, n, i) { if (!(i + 4 <= n)) trap(3); o += i; return (a[o] | a[o + 1] << 8 | a[o + 2] << 16 | a[o + 3] << 24) >>> 0; }
+function loadle64(a, o, n, i) { if (!(i + 8 <= n)) trap(3); return join64(loadle32(a, o, n, i + 4), loadle32(a, o, n, i)); }
+function storele(s, w, x, i) {
+  if (!(i + w <= s.n)) trap(3);
+  const o = s.o + i, lo = low32(x);
+  for (let k = 0; k < w && k < 4; k++) s.a[o + k] = lo >>> 8 * k & 255;
+  if (w === 8) { const hi = high32(x); for (let k = 0; k < 4; k++) s.a[o + 4 + k] = hi >>> 8 * k & 255; }
+}
+
+// Vectors, one lane at a time.
+function lanes1(a, y, f) { return a.map((x) => f(x, y)); }
+function lanes(a, b, f) {
+  if (b.length !== a.length) gap('lanes of two widths');
+  const r = new Array(a.length); for (let i = 0; i < r.length; i++) r[i] = f(a[i], b[i]); return r; }
+function laneload(a, o, n, at, w) { if (!(at + w <= n)) trap(3); return a.slice(o + at, o + at + w); }
+function loadbytes(a, o, w) { return w === 1 ? a[o] : w === 2 ? a[o] | a[o + 1] << 8 : w === 4 ? loadle32(a, o, 4, 0) : loadle64(a, o, 8, 0); }
+function laneloadle(a, o, n, at, w, size, f) {
+  if (!(at + w * size <= n)) trap(3);
+  const r = new Array(w);
+  for (let i = 0; i < w; i++) r[i] = f(loadbytes(a, o + at + i * size, size));
+  return r;
+}
+function lanestore(to, v, at, size) {
+  if (!(at + v.length * (size || 1) <= to.n)) trap(3);
+  for (let i = 0; i < v.length; i++) if (size <= 1) to.a[to.o + at + i] = size === 1 ? Number(v[i]) & 255 : v[i]; else storele(to, size, v[i], at + i * size);
+}
+function parts(x) { // x as m * 2^e, exactly
+  F.setFloat64(0, x); const hi = F.getUint32(0), e = hi >>> 20 & 2047, m = BigInt(hi & 0xfffff) << 32n | BigInt(F.getUint32(4));
+  const n = e === 0 ? m : m | 1n << 52n; return [x < 0 ? -n : n, (e === 0 ? 1 : e) - 1075];
+}
+// a * b + c rounded once, to `p` bits and no finer than 2^low.
+function fma(a, b, c, p, low) {
+  if (!isFinite(a) || !isFinite(b) || !isFinite(c) || a === 0 || b === 0) return p === 24 ? Math.fround(a * b + c) : a * b + c;
+  const [ma, ea] = parts(a), [mb, eb] = parts(b), [mc, ec] = parts(c), e = Math.min(ea + eb, ec);
+  const s = (ma * mb << BigInt(ea + eb - e)) + (mc << BigInt(ec - e)), n = s < 0n ? -s : s;
+  if (n === 0n) return 0;
+  const drop = Math.max(n.toString(2).length - p, low - e);
+  let q = n, k = e;
+  if (drop > 0) { const d = BigInt(drop), half = 1n << d - 1n, rest = n & (1n << d) - 1n; q = n >> d; k += drop; if (rest > half || rest === half && (q & 1n)) q++; }
+  let r = Number(q); if (k > 900) { r *= 2 ** 900; k -= 900; } r *= 2 ** k;
+  if (p === 24) r = Math.fround(r);
+  return s < 0n ? -r : r;
+}
+function dot(acc, a, b) { return acc.map((x, k) => { for (let j = 4 * k; j < 4 * k + 4; j++) x += a[j] * b[j]; return x; }); }
+function madd(a, b, w) { const r = new Array(w); for (let k = 0; k < w; k++) r[k] = a[2 * k] * b[2 * k] + a[2 * k + 1] * b[2 * k + 1] | 0; return r; }
+function compress(v, m) { const r = v.filter((_, i) => m[i]); while (r.length < v.length) r.push(0); return r; }
+function movemask(v) {
+  let lo = 0, hi = 0;
+  for (let i = 0; i < v.length; i++) if (v[i]) { if (i < 32) lo |= 1 << i; else hi |= 1 << i - 32; }
+  return join64(hi >>> 0, lo >>> 0);
+}
+function swizzle(t, ix) { return ix.map((k, i) => k < 16 ? t[(i & ~15) + k] : 0); }
+function alignr(a, b, n) { if (!(n <= a.length)) trap(3); return a.slice(n).concat(b.slice(0, n)); }
+
+// What std asks of an operating system.
+function emptystr() { return ''; }
+function clearstr() { o0 = ''; }
+function samestr(s) { o0 = s; }
+function strcap(s) { o0 = s; return s.length > 23 ? s.length : 0; }
+function samestrs(a, b) { return a === b; }
+function counter() { return 0; }
+function nowns() { return Math.round(performance.now() * 1e6); }
+const fs = require('fs');
+function pushint(s, n) { o0 = s + n; }
+function writeall(fd, bytes, written) {
+  const b = Uint8Array.from(bytes.a.slice(bytes.o, bytes.o + bytes.n));
+  for (let at = 0; at < b.length;) at += fs.writeSync(fd, b, at);
+  o2 = b.length;
+  return { $: 0, value: undefined };
+}
+function findnonascii(s, at, end) { for (let i = at; i < end; i++) if (s.a[s.o + i] >= 128) return i; return end; }
+function clockns(which) { return which === 1 ? monotonic() : wall(); }
+function monotonic() { return num(process.hrtime.bigint()); }
+function wall() { return num(BigInt(Date.now()) * 1000000n); }
+
+function runtests(tests) {
+  const n = { pass: 0, fail: 0, trap: 0, gap: 0, broken: 0, skip: 0 };
+  const part = Number(process.env.PART ?? 0), parts = Number(process.env.PARTS ?? 1);
+  const heavy = (t) => /blake3|Blake3/.test(t[0]) ? 1 : 0;
+  for (const [title, f, fails] of tests.sort((a, b) => heavy(a) - heavy(b)).filter((_, i) => i % parts === part)) {
+    let end = 'pass', why = '';
+    const began = performance.now();
+    if (f === null) end = 'skip';
+    else try { const r = f(); if (fails && (r.$ ?? r) !== 0) { end = 'fail'; why = JSON.stringify(r, (_, v) => typeof v === 'bigint' ? String(v) : v); } }
+    catch (e) { end = e instanceof Trap ? 'trap' : e instanceof Gap ? 'gap' : 'broken'; why = e.message + (e.stack.split('\n').slice(1, 9).join(' <').replace(/\(.*?:(\d+):\d+\)/g, '$1').replace(/ +/g, ' ')); }
+    n[end]++;
+    console.log(end + '\t' + Buffer.from(title, 'latin1').toString() + '\t' + why.slice(0, 700) + '\t' + Math.round(performance.now() - began));
+  }
+  console.error(JSON.stringify(n));
+}
+function start(main, fails) {
+  try {
+    const r = main();
+    if (fails && r.$ !== 0) { fs.writeSync(2, 'error: ' + JSON.stringify(r) + '\n'); process.exitCode = 1; }
+    else { const code = fails ? r.value : r; if (typeof code === 'number') process.exitCode = code; }
+  } catch (e) {
+    if (e instanceof Trap) { fs.writeSync(2, 'trap: ' + e.message + '\n'); process.exitCode = 134; }
+    else if (e instanceof RangeError && /call stack/.test(e.message)) { fs.writeSync(2, 'trap: stack overflow\n'); process.exitCode = 134; }
+    else throw e;
+  }
+}
+"#

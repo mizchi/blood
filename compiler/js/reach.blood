@@ -1,0 +1,53 @@
+/// Which definitions a program's entry reaches, and what it asks of the machine below them.
+namespace blood.js
+
+/// The lookup tables one module's readers share: rows of functions, constants, structs, enums, names.
+pub struct Tables {
+    pub fns: Map<u32, u64>, pub consts: Map<u32, u64>, pub structs: Map<u32, u64>, pub enums: Map<u32, u64>, pub names: Map<u32, str>,
+}
+
+pub fn tables_of(m: compiler.BirModule) -> Tables {
+    let t = Tables { fns: Map.new(), consts: Map.new(), structs: Map.new(), enums: Map.new(), names: Map.new() }
+    for i in 0..m.functions.len() { t.fns.insert(m.functions[i].def, i) }
+    for i in 0..m.consts.len() { t.consts.insert(m.consts[i].def, i) }
+    for i in 0..m.structs.len() { t.structs.insert(m.structs[i].def, i) }
+    for i in 0..m.enums.len() { t.enums.insert(m.enums[i].def, i) }
+    for n in m.names { t.names.insert(n.def, n.name.clone()) }
+    for n in m.runtime { if !t.names.contains(n.def) { t.names.insert(n.def, n.name.clone()) } }
+    t
+}
+
+pub fn name_of(t: Tables, def: u32) -> str { t.names.get_cloned(def) ?? "d$def" }
+
+/// The definitions `op` names: callees, closure bodies and constants.
+pub fn op_defs(op: compiler.BirOp) -> Vec<u32> {
+    match op {
+        .Call { callee, .. } => [callee]
+        .MakeFn { code, .. } | .MakeStackFn { code, .. } => [code]
+        .LoadConstDef { def_hash, .. } => [def_hash]
+        .BufLen { source: .Const { def, .. }, .. } | .BufGet { source: .Const { def, .. }, .. } => [def]
+        _ => []
+    }
+}
+
+/// Every function and constant reachable from `roots`, in first-reached order. `stop` names the
+/// functions a JavaScript body replaces, so nothing below them is followed.
+pub fn reach(m: compiler.BirModule, t: Tables, roots: Vec<u32>, stop: |str| -> bool) -> (Vec<u32>, Vec<u32>) {
+    let fns: Vec<u32> = []; let consts: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = roots.clone()
+    while work.len() > 0 {
+        let d = work.pop() catch { std.NotFound { .. } => break }
+        if seen.contains(d) { continue }
+        seen.insert(d)
+        if t.fns.get_cloned(d) is .Some(row) {
+            fns.push(d)
+            if stop(name_of(t, d)) { continue }
+            for b in m.functions[row].function.blocks { for i in b.insts { for x in op_defs(i.op) { work.push(x) } } }
+        } else if t.consts.get_cloned(d) is .Some(row) {
+            consts.push(d)
+            if m.consts[row].value is .None { for b in m.consts[row].init_fn.blocks { for i in b.insts { for x in op_defs(i.op) { work.push(x) } } } }
+        }
+    }
+    (fns, consts)
+}

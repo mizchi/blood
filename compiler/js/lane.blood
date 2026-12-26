@@ -1,0 +1,94 @@
+/// Vector operations, one lane at a time: a vector is an array nothing changes in place.
+namespace blood.js
+
+@derive(Copy)
+priv struct Lanes { priv scalar: Option<compiler.BirScalar>, priv width: u64 }
+
+priv fn lanes_of(m: compiler.BirModule, ty: u32) -> Option<Lanes> {
+    match m.types[ty.to_u64()] {
+        .Simd { lane, width } => .Some(Lanes { scalar: .Some(lane), width: width.to_u64() })
+        .Array { elem, len } => match m.types[elem.to_u64()] {
+            .Scalar { scalar } => .Some(Lanes { scalar: .Some(scalar), width: len.to_u64() })
+            .Bool => .Some(Lanes { scalar: .None, width: len.to_u64() })
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// `op` over the lanes of `a` and `b` (`one_b`: one amount for every lane), or `None` where one lane has no JavaScript.
+pub fn lane_binary(m: compiler.BirModule, ty: u32, op: compiler.BirBinOp, a: str, b: str, one_b: bool) -> Option<str> {
+    let l = lanes_of(m, ty) ?? return .None
+    let one: Option<str> = match l.scalar {
+        .Some(s) => binary(s, op, "x", "y")
+        .None => match op { .Eq => .Some("x === y"), .Ne | .BitXor => .Some("x !== y"), .BitOr => .Some("x || y"), .BitAnd => .Some("x && y"), _ => .None }
+    }
+    match one { .Some(x) => .Some(if one_b { "lanes1($a, $b, (x, y) => $x)" } else { "lanes($a, $b, (x, y) => $x)" }), .None => .None }
+}
+
+pub fn lane_unary(m: compiler.BirModule, ty: u32, op: compiler.BirUnaryOp, a: str) -> Option<str> {
+    let l = lanes_of(m, ty) ?? return .None
+    let one: Option<str> = match l.scalar { .Some(s) => unary(s, op, "x"), .None => if op is .BoolNot { .Some("!x") } else { .None } }
+    match one { .Some(x) => .Some("$a.map((x) => $x)"), .None => .None }
+}
+
+pub fn lane_width(m: compiler.BirModule, ty: u32) -> u64 { match lanes_of(m, ty) { .Some(l) => l.width, .None => 0 } }
+
+/// A vector operation with a result, over arguments already spelled. `at` is the first argument as
+/// the `array, start, length` a load reads.
+pub fn lane_op(m: compiler.BirModule, ty: u32, kind: compiler.LaneOpKind, args: Vec<str>, at: str) -> Option<str> {
+    let l = lanes_of(m, ty) ?? return .None
+    let w = l.width
+    let bytes = match l.scalar { .Some(s) => compiler.bit_width(s) / 8, .None => 1 }
+    match kind {
+        .LoadSlice => .Some("laneload($at, ${args[1]}, $w)")
+        .Load => match l.scalar {
+            .Some(.F64) => .Some("laneloadle($at, ${args[1]}, $w, 8, u64asf64)")
+            .Some(.F32) => .Some("laneloadle($at, ${args[1]}, $w, 4, u32asf32)")
+            .Some(.F16) => .None
+            .Some(s) => .Some("laneloadle($at, ${args[1]}, $w, $bytes, (x) => ${if s is .U64 { "x" } else if s is .I64 { "bitsi64(x)" } else { cut(s, "x") }})")
+            .None => .Some("laneloadle($at, ${args[1]}, $w, 1, (x) => x !== 0)")
+        }
+        .Movemask => .Some("movemask(${args[0]})")
+        .Select => .Some("${args[0]}.map((x, i) => x ? ${args[1]}[i] : ${args[2]}[i])")
+        .Swizzle => .Some("swizzle(${args[0]}, ${args[1]})")
+        .Alignr => .Some("alignr(${args[0]}, ${args[1]}, ${args[2]})")
+        .ReduceAdd => match l.scalar {
+            .Some(s) => match binary(s, if compiler.is_float(s) { .FloatAdd } else { .IntAddWrap }, "x", "y") { .Some(x) => .Some("${args[0]}.reduce((x, y) => $x)"), .None => .None }
+            .None => .None
+        }
+        .PopCount => match l.scalar { .Some(s) => match unary(s, .PopCount, "x") { .Some(x) => .Some("${args[0]}.map((x) => $x)"), .None => .None }, .None => .None }
+        .SatAdd | .SatSub => match l.scalar {
+            .Some(s) if bytes < 8 && !compiler.is_float(s) => {
+                let hi: u64 = if compiler.is_signed_int(s) { (1 << (bytes * 8 - 1)) - 1 } else { (1 << (bytes * 8)) - 1 }
+                let lo = if compiler.is_signed_int(s) { "-${hi + 1}" } else { "0" }
+                .Some("lanes(${args[0]}, ${args[1]}, (x, y) => Math.min($hi, Math.max($lo, x ${if kind is .SatAdd { "+" } else { "-" }} y)))")
+            }
+            _ => .None
+        }
+        .Fma => match l.scalar {
+            .Some(.F64) => .Some("${args[0]}.map((x, i) => fma(x, ${args[1]}[i], ${args[2]}[i], 53, -1074))")
+            .Some(.F32) => .Some("${args[0]}.map((x, i) => fma(x, ${args[1]}[i], ${args[2]}[i], 24, -149))")
+            _ => .None
+        }
+        .Madd => .Some("madd(${args[0]}, ${args[1]}, $w)")
+        .WidenU8 | .WidenI8 => .Some(args[0].clone())
+        .UDot => .Some("dot(${args[0]}, ${args[1]}, ${args[2]}).map((x) => x >>> 0)")
+        .SDot | .UsDot => .Some("dot(${args[0]}, ${args[1]}, ${args[2]}).map((x) => x | 0)")
+        .Compress => .Some("compress(${args[0]}, ${args[1]})")
+        _ => .None
+    }
+}
+
+pub fn lane_bytes(m: compiler.BirModule, ty: u32) -> u64 {
+    match lanes_of(m, ty) { .Some(l) => match l.scalar { .Some(s) => compiler.bit_width(s) / 8, .None => 1 }, .None => 0 }
+}
+
+/// The lanes of `x` as the integers a byte store writes.
+pub fn lane_words(m: compiler.BirModule, ty: u32, x: str) -> str {
+    match lanes_of(m, ty) {
+        .Some(l) if l.scalar is .Some(.F64) => "$x.map(f64asu64)"
+        .Some(l) if l.scalar is .Some(.F32) => "$x.map(f32asu32)"
+        _ => x.clone()
+    }
+}

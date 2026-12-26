@@ -288,6 +288,10 @@ pub fn emit_cc_digest_portable(cc_path: str, target: str, purpose: blood.drive_c
 /// Bankless by construction: all shards are assembled in memory and nothing is compiled, so a
 /// receipt hit can never hide a shard from the manifest or hand back an empty `.ll`.
 pub fn emit_ir_export(mut disk: blood.drive_core.Disk, move prog: blood.query.ClosedBundle, emitter: compiler.UnitEmitterId, entry: str, target: str, out_dir: str, link: NativeLinkSpec) -> EmitIrReport needs { std.os.Libc } fails { EmitFault } {
+    if link_bir_dump_path() is .Some(path) {
+        emit_ir_write_bytes(mut disk, path, linked_bir_bytes(prog)?)?
+        return EmitIrReport { out_dir: path.clone(), shards: 0 }
+    }
     let _ = emit_ir_prepare_native(mut disk, link)?
     let cc_path = blood.drive_core.cc_program()
     let purpose = blood.drive_core.EmitPurpose.Release
@@ -301,4 +305,54 @@ pub fn emit_ir_export(mut disk: blood.drive_core.Disk, move prog: blood.query.Cl
     let units: Vec<EmittedUnit> = move rendered.units
     if sid is .Some(u) { units.push(u) }
     emit_ir_files(mut disk, out_dir, target, cc, link, mut man, units)?
+}
+
+/// `BLOOD_EMIT_BIR=FILE`: where `--emit ir` writes the linked BIR module instead of LLVM IR.
+priv fn link_bir_dump_path() -> Option<str> needs { std.os.Libc } {
+    let path = blood.drive_core.env_text("BLOOD_EMIT_BIR")
+    if path == "" { .None } else { .Some(path) }
+}
+
+/// The whole program `prog` as one linked, verified BIR module in wire form.
+priv fn linked_bir_bytes(prog: blood.query.ClosedBundle) -> Vec<u8> fails { EmitFault } {
+    let .Main { entry_unit, .. } = prog.entry else { fail EmitFault.BodyGap { item: "bir", reason: "only a program with a main can be written as BIR" } }
+    let entry = prog.units[entry_unit].unit.id
+    let units: Vec<blood.link.LinkUnit> = [u.unit.clone() for u in prog.units]
+    let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
+    let rt: Vec<blood.link.RtBinding> = [blood.link.RtBinding { name: r.name.clone(), id: prog.units[r.unit_index].content } for r in prog.runtime]
+    try {
+        let linked = blood.link.link_bir_named(units, prog.sigs, consts, [], rt, prog.target, compiler.EntryAbi.Program, .Some(entry), .AllowWithProof, .Refuse)?
+        blood.link.write_module(linked.wire, linked.frames, compiler.WIRE_VERSION)?
+    } catch {
+        compiler.InvalidBir { rule } => fail EmitFault.BodyGap { item: "bir", reason: "invalid BIR: rule ${compiler.rule_code(rule)}" }
+        std.Malformed { at } => fail EmitFault.Malformed { item: "bir", at }
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "bir", reason }
+        blood.link.RtMissing { names, .. } => fail EmitFault.BodyGap { item: "bir", reason: "missing runtime: ${std.text.join(names, ", ")}" }
+        blood.Unsupported { rule, .. } => fail EmitFault.BodyGap { item: "bir", reason: "link rule $rule" }
+    }
+}
+
+/// Writes the linked BIR of a test batch to `BLOOD_EMIT_BIR-<first test>.bir`, and beside it a
+/// `.tests` file with each test's definition id and name. Nothing about the run changes.
+pub fn dump_test_bir(mut disk: blood.drive_core.Disk, prog: blood.query.ClosedBundle) needs { std.os.Libc } {
+    let .Some(prefix) = link_bir_dump_path() else { return }
+    let .Tests { cases, dispatch_unit } = prog.entry else { return }
+    let units: Vec<blood.link.LinkUnit> = [u.unit.clone() for u in prog.units]
+    let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
+    let rt: Vec<blood.link.RtBinding> = [blood.link.RtBinding { name: r.name.clone(), id: prog.units[r.unit_index].content } for r in prog.runtime]
+    let linked = blood.link.link_bir_named(units, prog.sigs, consts, [], rt, prog.target, compiler.EntryAbi.Report, .Some(prog.units[dispatch_unit].unit.id), .AllowWithProof, .Gap) catch { _ => { std.os.eprint("BIR dump: the batch did not link\n") ?? (); return } }
+    let by_sym: Map<compiler.SymbolHash, u32> = Map.new()
+    let refs = linked.wire.module.refs
+    for i in 0..refs.len() { if compiler.bir_ref_symbol(refs[i]) is .Some(sym) { by_sym.insert(sym, i.to_u32()) } }
+    let rows = ""
+    for c in cases {
+        let at = prog.unit_by_id.lookup(c.unit_id) ?? continue
+        let name = prog.units[at].unit.symbol ?? continue
+        let def = by_sym.get_cloned(compiler.symbol_hash(name)) ?? continue
+        rows.push("$def\t${c.name}\n")
+    }
+    let bytes = blood.link.write_module(linked.wire, linked.frames, compiler.WIRE_VERSION) catch { _ => { std.os.eprint("BIR dump: the batch has no wire form\n") ?? (); return } }
+    let path = "$prefix-${blood.Hash.hex(cases[0].run_id)[0..8]}"
+    emit_ir_write_bytes(mut disk, "$path.bir", bytes) catch { _ => { std.os.eprint("BIR dump: cannot write $path.bir\n") ?? () } }
+    emit_ir_write_bytes(mut disk, "$path.tests", std.bytes.of_str(rows)) catch { _ => { std.os.eprint("BIR dump: cannot write $path.tests\n") ?? () } }
 }

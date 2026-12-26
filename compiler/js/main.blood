@@ -1,0 +1,55 @@
+/// `bir-js FILE.bir`: reads one linked BIR module and writes the JavaScript it compiles to.
+namespace blood.js
+
+priv fn count(mut into: Map<str, u64>, key: str) { into.insert(key.clone(), (into.get_cloned(key) ?? 0) + 1) }
+
+priv fn print_counts(title: str, m: Map<str, u64>) needs { std.sys.Stdio } {
+    let names = m.keys(); names.sort()
+    let line = "$title:"
+    for n in names { line.push(" $n=${m.get_cloned(n) ?? 0}") }
+    std.sys.Stdio.eprintln(line)
+}
+
+pub fn main() -> u8 { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } { run() } }
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 1 { std.sys.Stdio.eprintln("usage: bir-js FILE.bir"); return 2 }
+    let raw = try { std.sys.Fs.read(args[0])? } catch { e => { std.sys.Stdio.eprintln("cannot read ${args[0]}: $e"); return 2 } }
+    let wire = try { compiler.read_envelope(raw.view_of(), compiler.WIRE_VERSION)? } catch { e => { std.sys.Stdio.eprintln("not a BIR module: $e"); return 2 } }
+    std.sys.Stdio.eprintln("functions ${wire.module.functions.len()} types ${wire.module.types.len()} consts ${wire.module.consts.len()} entry ${wire.module.entry}")
+    if args.len() > 1 && args[1] == "--list" { list(wire.module); return 0 }
+    let m = wire.module.clone()
+    for i in 0..m.functions.len() {
+        try { compiler.prune_target_blocks(mut m.functions[i].function, wire.module.types, compiler.target_from_triple("wasm32-wasip1") ?? return 2, "wasm32-wasip1")? } catch { e => { std.sys.Stdio.eprintln("not for this target: ${e.reason}") } }
+    }
+    let p = if args.len() > 2 && args[1] == "--tests" {
+        let rows = std.sys.Fs.read_text(args[2]) catch { _ => { std.sys.Stdio.eprintln("cannot read ${args[2]}"); return 2 } }
+        let tests: Vec<(u32, str)> = []
+        for row in rows.lines() {
+            let tab = row.find("\t") ?? continue
+            let id = std.num.parse_u64(row[..tab]) ?? continue
+            tests.push((id.to_u32(), row[tab + 1..].clone()))
+        }
+        emit_tests(m, tests)
+    } else { emit(m) }
+    if p.gaps.len() > 0 { print_counts("no JavaScript for", p.gaps) }
+    std.sys.Stdio.eprintln("${p.functions} functions, ${p.text.len()} bytes")
+    try { std.sys.Stdio.write_out(p.text)? } catch { e => { std.sys.Stdio.eprintln("cannot write: $e"); return 1 } }
+    0
+}
+
+priv fn list(m: compiler.BirModule) needs { std.sys.Stdio } {
+    let t = tables_of(m)
+    let (fns, consts) = reach(m, t, [m.entry], { _ => false })
+    std.sys.Stdio.eprintln("reached functions ${fns.len()} consts ${consts.len()}")
+    for d in fns {
+        let f = m.functions[t.fns.get_cloned(d) ?? continue].function
+        let ops: Map<str, u64> = Map.new(); let n: u64 = 0
+        for b in f.blocks { for i in b.insts {
+            n += 1
+            count(mut ops, if i.op is .CCall { sig, .. } { "ccall:${sig.symbol}" } else { compiler.bir_op_name(i.op) })
+        } }
+        print_counts("$d ${name_of(t, d)} [$n]", ops)
+    }
+}

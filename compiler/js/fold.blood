@@ -1,0 +1,236 @@
+/// Puts instructions back into expressions. A value read once waits as text until its reader is
+/// written, unless something in between could change it or be changed by it.
+namespace blood.js
+
+/// What evaluating an expression, or running a statement, touches.
+pub struct Eff {
+    /// Slots read by name that may be given another value.
+    pub reads: Vec<u32>,
+    /// Slots given a new value.
+    pub writes: Vec<u32>,
+    /// Reads something that can change in place.
+    pub mem: bool,
+    /// Changes something in place.
+    pub set: bool,
+    pub trap: bool,
+    /// Runs code that may do any of these but name this function's slots.
+    pub act: bool,
+}
+
+pub fn Eff.none() -> Eff { Eff { reads: [], writes: [], mem: false, set: false, trap: false, act: false } }
+pub fn Eff.all() -> Eff { Eff { reads: [], writes: [], mem: true, set: true, trap: true, act: true } }
+
+pub fn Eff.add(mut a: Eff, b: Eff) {
+    for s in b.reads { if !a.reads.contains(s) { a.reads.push(s) } }
+    for s in b.writes { if !a.writes.contains(s) { a.writes.push(s) } }
+    a.mem = a.mem || b.mem; a.set = a.set || b.set; a.trap = a.trap || b.trap; a.act = a.act || b.act
+}
+
+priv fn before(a: Eff, b: Eff) -> bool {
+    if a.act && (b.act || b.mem || b.set || b.trap) { return true }
+    if a.set && (b.mem || b.set) { return true }
+    if a.trap && b.trap { return true }
+    for s in a.writes { if b.reads.contains(s) || b.writes.contains(s) { return true } }
+    false
+}
+/// Whether the order of `a` and `b` can be seen.
+pub fn clash(a: Eff, b: Eff) -> bool { before(a, b) || before(b, a) }
+
+/// The value of a register, or of a slot stored once and read once.
+@derive(Eq, Copy)
+pub enum Key { Reg { id: u32 }, Slot { id: u32 } }
+
+/// A value not written yet. A name (`again`) may be spelled at every read.
+pub struct Pend { pub key: Key, pub text: str, pub again: bool, pub eff: Eff }
+
+/// A statement, and as much of its shape as a later one can use.
+pub enum Shape {
+    Plain
+    /// `if (cond) { body }`, with nothing after it.
+    Guard { cond: str, eff: Eff, body: Vec<Stmt> }
+    /// `eff` is what evaluating `value` touches.
+    Set { slot: u32, value: str, eff: Eff }
+    Return { value: str }
+    Let { name: str }
+}
+pub struct Stmt { pub text: str, pub shape: Shape }
+
+/// Whether `x` is one name or plain number.
+pub fn is_name(x: str) -> bool {
+    for i in 0..x.len() {
+        let c = x.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    x.len() > 0
+}
+
+/// Where the text that starts at `i` and holds whole brackets ends: the first `stop` outside them.
+priv fn unit_end(x: str, i: u64, stop: u8) -> u64 {
+    let depth: u64 = 0; let at = i
+    while at < x.len() {
+        let c = x.byte(at)
+        if c == '"' {
+            at += 1
+            while at < x.len() && x.byte(at) != '"' { at += if x.byte(at) == '\\' { 2 } else { 1 } }
+        } else if depth == 0 && c == stop { return at }
+        else if c == '(' || c == '[' || c == '{' { depth += 1 }
+        else if c == ')' || c == ']' || c == '}' { if depth == 0 { return at }; depth -= 1 }
+        at += 1
+    }
+    x.len()
+}
+
+/// `x` without the one pair of parentheses around all of it.
+pub fn bare(x: str) -> str {
+    if x.len() < 2 || x.byte(0) != '(' || unit_end(x, 1, ')') != x.len() - 1 { return x.clone() }
+    x[1..x.len() - 1].clone()
+}
+
+/// The opposite of condition `c`.
+pub fn negated(c: str) -> str {
+    let x = bare(c)
+    if x.len() == c.len() { return "(!$c)" }
+    if x.byte(0) == '!' && unit_end(x, 1, ' ') == x.len() { return x[1..].clone() }
+    let at = unit_end(x, 0, ' ')
+    if at + 5 < x.len() {
+        let op = x[at..at + 5]
+        let end = unit_end(x, at + 5, ' ')
+        if end == x.len() && op == " === " { return "(${x[..at]} !== ${x[at + 5..]})" }
+        if end == x.len() && op == " !== " { return "(${x[..at]} === ${x[at + 5..]})" }
+    }
+    "(!$c)"
+}
+
+/// `c ? a : b`, as `&&` or `||` where one side is a plain truth value.
+pub fn chosen(c: str, a: str, b: str) -> str {
+    if a == "true" && b == "false" { return c.clone() }
+    if a == "false" && b == "true" { return negated(c) }
+    if b == "false" { return "($c && $a)" }
+    if a == "true" { return "($c || $b)" }
+    if a == "false" { return "(${negated(c)} && $b)" }
+    if b == "true" { return "(${negated(c)} || $a)" }
+    "($c ? $a : $b)"
+}
+
+priv fn put(mut fx: Fx, move s: Stmt) { fx.out.push(s) }
+
+/// Writes `s`, after every waiting value whose order against it can be seen.
+priv fn line(mut fx: Fx, s: str) { shaped(mut fx, s, .Plain) }
+priv fn shaped(mut fx: Fx, s: str, move shape: Shape) {
+    let now = fx.cur.clone()
+    settle(mut fx, now)
+    put(mut fx, Stmt { text: s.clone(), shape: move shape })
+}
+
+/// Writes out the waiting values that `e` must not overtake.
+priv fn settle(mut fx: Fx, e: Eff) {
+    let out = [clash(p.eff, e) for p in fx.pend]
+    spill(mut fx, move out)
+}
+
+/// Writes out the marked values, and those that must be evaluated before one of them.
+priv fn spill(mut fx: Fx, move out: Vec<bool>) {
+    let n = fx.pend.len()
+    if !out.contains(true) { return }
+    for k in 0..n {
+        let i = n - 1 - k
+        if out[i] { for j in 0..i { if clash(fx.pend[j].eff, fx.pend[i].eff) { out[j] = true } } }
+    }
+    let kept: Vec<Pend> = []
+    let gone: Vec<Pend> = []
+    for i in 0..n { if out[i] { gone.push(fx.pend[i].clone()) } else { kept.push(fx.pend[i].clone()) } }
+    fx.pend = kept
+    for p in gone {
+        match p.key {
+            .Reg { id } => if fx.left[id.to_u64()] > 0 { put(mut fx, Stmt { text: "const r$id = ${bare(p.text)};", shape: .Plain }) }
+            .Slot { id } => put(mut fx, Stmt { text: "const v$id = ${bare(p.text)};", shape: .Plain })
+        }
+    }
+}
+
+priv fn waiting(fx: Fx, key: Key) -> Option<u64> {
+    for i in 0..fx.pend.len() { if fx.pend[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// The text of `key` if it waits; what it touches becomes part of the instruction being written.
+priv fn take(mut fx: Fx, key: Key) -> Option<str> {
+    let i = waiting(fx, key) ?? return .None
+    let p = fx.pend[i].clone()
+    fx.cur.add(p.eff)
+    if !p.again {
+        let rest: Vec<Pend> = []
+        for j in 0..fx.pend.len() { if j != i { rest.push(fx.pend[j].clone()) } }
+        fx.pend = rest
+    }
+    .Some(p.text)
+}
+
+priv fn reg(mut fx: Fx, r: u32) -> str {
+    if fx.text[r.to_u64()] is .Some(t) { return t.clone() }
+    take(mut fx, .Reg { id: r }) ?? "r$r"
+}
+priv fn slot(mut fx: Fx, s: u32) -> str {
+    if fx.plan.alias[s.to_u64()] is .Some(t) { return t.clone() }
+    take(mut fx, .Slot { id: s }) ?? slot_name(s)
+}
+
+/// Defines `r` as `x`.
+priv fn def(mut fx: Fx, r: u32, x: str) {
+    let i = r.to_u64()
+    let e = fx.cur.clone()
+    if fx.unit[i] || fx.uses[i] == 0 {
+        if e.act || e.trap || e.set { line(mut fx, if x.starts_with("{") || x.starts_with("(") { "($x);" } else { "$x;" }) }
+        fx.text[i] = .Some("undefined")
+        return
+    }
+    let steady = is_name(x) && e.reads.len() == 0 && !(e.act || e.mem || e.set || e.trap)
+    if !fx.once[i] { line(mut fx, "r$r = ${bare(x)};") }
+    else if steady { fx.text[i] = .Some(x.clone()) }
+    else if fx.local[i] && (fx.uses[i] == 1 || (is_name(x) && !(e.act || e.mem || e.set || e.trap))) {
+        fx.pend.push(Pend { key: .Reg { id: r }, text: x.clone(), again: is_name(x) && !(e.act || e.mem || e.set || e.trap), eff: e })
+    } else { line(mut fx, "const r$r = ${bare(x)};") }
+}
+priv fn pure(mut fx: Fx, r: u32, x: str) { def(mut fx, r, x) }
+
+/// `if (cond) { body }`.
+priv fn guard(mut fx: Fx, cond: str, eff: Eff, move body: Vec<Stmt>) {
+    if body.len() == 1 {
+        if body[0].shape is .Guard { cond: c, eff: e, body: inner } {
+            let both = "($cond && $c)"; let all = eff.clone(); all.add(e)
+            put(mut fx, Stmt { text: "if ${both} ${block_of(inner)}", shape: .Guard { cond: both, eff: all, body: inner.clone() } })
+            return
+        }
+    }
+    put(mut fx, Stmt { text: "if (${bare(cond)}) ${block_of(body)}", shape: .Guard { cond: cond.clone(), eff: eff.clone(), body } })
+}
+
+priv fn declares(body: Vec<Stmt>) -> bool {
+    for s in body { if s.text.starts_with("const ") || s.text.starts_with("let ") { return true } }
+    false
+}
+
+/// `body` as one statement.
+priv fn braced(body: Vec<str>, decl: bool) -> str {
+    if body.len() == 1 && !decl { return body[0].clone() }
+    "{\n${std.text.join(body, "\n")}\n}"
+}
+priv fn block_of(body: Vec<Stmt>) -> str { braced([s.text.clone() for s in body], declares(body)) }
+
+/// Gives slot `s` the value `x`, declaring it where an empty declaration just before waits for one.
+priv fn set(mut fx: Fx, s: u32, x: str, eff: Eff) {
+    let to = slot_name(s)
+    let shape = Shape.Set { slot: s, value: x.clone(), eff: eff.clone() }
+    let i = fx.out.len()
+    while i > 0 {
+        i -= 1
+        let .Let { name } = fx.out[i].shape else { break }
+        if name != to { continue }
+        let rest: Vec<Stmt> = []
+        for j in 0..fx.out.len() { if j != i { rest.push(fx.out[j].clone()) } }
+        fx.out = rest
+        put(mut fx, Stmt { text: "let $to = ${bare(x)};", shape })
+        return
+    }
+    put(mut fx, Stmt { text: "$to = ${bare(x)};", shape })
+}

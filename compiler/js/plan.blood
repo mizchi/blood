@@ -1,0 +1,198 @@
+/// Which operands an instruction may take as unwritten text, and what the instruction touches.
+namespace blood.js
+
+pub struct Plan {
+    /// Each operand is spelled once, in the order it is read, before the instruction's own effect.
+    pub fold: bool,
+    /// Operands spelled more than once, so they need a name.
+    pub hold: Vec<u32>,
+    /// Operands that are an index of a place, so its bounds check comes after them.
+    pub inside: Vec<u32>,
+    /// What the instruction's own text reads in between its operands.
+    pub first: Eff,
+    pub eff: Eff,
+    /// Operands end up in code that runs later.
+    pub later: bool,
+}
+
+priv fn place_eff(m: compiler.BirModule, mut k: Mod, fx: Fx, p: compiler.BirPlace) -> Eff {
+    let e = Eff.none()
+    let s = p.root.to_u64()
+    if fx.plan.shared[s] { e.mem = true }
+    if !fx.plan.steady[s] && fx.plan.alias[s] is .None { e.reads.push(p.root) }
+    let ty = fx.f.slots[s].ty
+    for i in 0..p.projections.len() {
+        let hop = p.projections[i]
+        if hop is .Index { bounds, .. } { e.mem = true; if bounds is .Checked { e.trap = true } }
+        else if hop is .Deref || (i > 0 && m.types[ty.to_u64()] is .View) { e.mem = true }
+        else if i == 0 && !shareable(m, mut k, strip_view(m, ty)) { e.mem = true }
+        ty = compiler.proj_ty(hop)
+    }
+    e
+}
+
+priv fn indexes(p: compiler.BirPlace) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for hop in p.projections { if hop is .Index { index, .. } { out.push(index) } }
+    out
+}
+/// The indexes of `p` that its text spells twice: a bounds check names the whole sequence again.
+priv fn twice(p: compiler.BirPlace, again: bool) -> Vec<u32> { let v = indexes(p); if again || v.len() > 1 { v } else { [] } }
+
+priv fn checks(b: compiler.Bounds) -> bool { b is .Checked }
+
+priv fn plain(move e: Eff) -> Plan { Plan { fold: true, hold: [], inside: [], first: Eff.none(), eff: e, later: false } }
+priv fn quiet() -> Plan { plain(Eff.none()) }
+priv fn traps(yes: bool) -> Plan { let e = Eff.none(); e.trap = yes; plain(e) }
+priv fn reads(yes: bool, trap: bool) -> Plan { let e = Eff.none(); e.mem = yes; e.trap = trap; plain(e) }
+/// An instruction on `p` that also does `more`; `again` when its text names `p` twice.
+priv fn at_place(m: compiler.BirModule, mut k: Mod, fx: Fx, p: compiler.BirPlace, again: bool, more: Eff) -> Plan {
+    let e = place_eff(m, mut k, fx, p)
+    let all = e.clone(); all.add(more)
+    Plan { fold: true, hold: twice(p, again), inside: indexes(p), first: e, eff: all, later: false }
+}
+priv fn changes() -> Eff { let e = Eff.none(); e.set = true; e.mem = true; e.trap = true; e }
+priv fn looks(trap: bool) -> Eff { let e = Eff.none(); e.mem = true; e.trap = trap; e }
+
+priv fn may_trap(op: compiler.BirBinOp, wide: bool) -> bool {
+    match op {
+        .IntAddChecked | .IntSubChecked | .IntMulChecked | .IntDivChecked | .IntRemChecked | .ShlChecked | .ShrChecked => true
+        .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap | .IntDivNonZero | .IntRemNonZero | .ShlInRange | .ShrInRange => wide
+        _ => false
+    }
+}
+
+/// Whether a copy of a value of `ty` is another object.
+priv fn object(m: compiler.BirModule, ty: u32) -> bool { m.types[ty.to_u64()] is .Struct | .Tuple | .Array | .Buf | .Enum }
+
+priv fn unshared(m: compiler.BirModule, mut k: Mod, fx: Fx, rs: Vec<u32>) -> bool {
+    for r in rs { if object(m, reg_ty(fx, r)) && !shareable(m, mut k, reg_ty(fx, r)) { return true } }
+    false
+}
+
+/// Whether reading a value of `ty` under `own` copies it.
+priv fn copies(m: compiler.BirModule, mut k: Mod, ty: u32, own: Option<compiler.OwnershipOp>) -> bool {
+    if own is .Some(.Take) || (own is .Some(.Read) && owned(m, k, ty)) { return false }
+    object(m, ty) && !shareable(m, mut k, ty)
+}
+
+pub fn plan_of(m: compiler.BirModule, mut k: Mod, fx: Fx, i: compiler.BirInst) -> Plan {
+    let wild = Plan { fold: false, hold: [], inside: [], first: Eff.none(), eff: Eff.all(), later: false }
+    match i.op {
+        .Const | .StrConst | .LoadConstDef | .UnwindBegin | .TargetLinux | .TargetOs | .SiteHere | .CpuHas | .CurrentTid | .BufNew | .ArenaSave | .ArenaEmptySlice => quiet()
+        .ContractBegin | .ContractEnd | .UnwindEnd | .TraceFail | .DropSlot | .AtomicFence | .ArenaRestore | .BufDropFrom => { wild.eff = Eff.none(); wild }
+        .Copy { src, .. } | .BlackBox { src, .. } => reads(unshared(m, mut k, fx, [src]), false)
+        .RtBindBorrow | .MathUnary | .StrLen | .StrEq | .StrConcat | .StrFromChar | .LaneSplat | .LaneBinary | .CarryArith | .Cast => quiet()
+        .Unary { ty, op, .. } => if op is .SwapBytes { wild.eff = Eff.none(); wild } else { traps(op is .IntNegChecked || (op is .IntNegNoWrap && m.types[ty.to_u64()] is .Scalar)) }
+        .Binary { operand_ty, op, .. } => traps(may_trap(op, m.types[operand_ty.to_u64()] is .Scalar(.U64) | .Scalar(.I64)))
+        .TestCheck => traps(true)
+        .MonotonicNs | .WallNs | .PerfCounter => plain(Eff.all())
+        .MakeStruct { fields, .. } | .MakeEnum { fields, .. } | .ConstructRec { fields, .. } => reads(unshared(m, mut k, fx, fields), false)
+        .MakeTuple { elems, .. } => reads(unshared(m, mut k, fx, elems), false)
+        .MakeArrayRepeat { elem, .. } => { let p = reads(true, false); if !shareable(m, mut k, reg_ty(fx, elem)) { p.hold.push(elem) }; p }
+        .ExtractField { base, .. } => reads(!shareable(m, mut k, strip_view(m, reg_ty(fx, base))), false)
+        .ExtractEnumTag { src, .. } | .ExtractEnumField { src, .. } => reads(!shareable(m, mut k, strip_view(m, reg_ty(fx, src))), false)
+        .LoadPlace { dst, place: p } => { let e = Eff.none(); e.mem = copies(m, mut k, reg_ty(fx, dst), i.ownership); at_place(m, mut k, fx, p, false, e) }
+        .ReadRecTag { place: p, .. } => at_place(m, mut k, fx, p, false, looks(false))
+        .LendPlace { dst, place: p } => if m.types[reg_ty(fx, dst).to_u64()] is .Mut { wild.later = true; wild } else { at_place(m, mut k, fx, p, false, Eff.none()) }
+        .TakeSlot { slot: s, .. } => at_place(m, mut k, fx, compiler.BirPlace { root: s, projections: [] }, false, Eff.none())
+        .StorePlace { place: p, .. } => {
+            let e = Eff.none()
+            if p.projections.len() == 0 {
+                e.writes.push(p.root); e.set = fx.plan.shared[p.root.to_u64()]
+                let q = plain(e); q.eff.mem = false; q
+            } else { e.set = true; at_place(m, mut k, fx, p, false, e) }
+        }
+        .CheckBounds { place: p, .. } => at_place(m, mut k, fx, p, false, looks(true))
+        .Call { args, callee, .. } => call_plan(m, mut k, fx, args, k.outs.get_cloned(callee))
+        .CallFn { args, .. } => call_plan(m, mut k, fx, args, .None)
+        .MakeFn | .MakeStackFn => { wild.later = true; wild }
+        .StrByte { src, bounds, .. } => { let p = traps(checks(bounds)); if checks(bounds) { p.hold.push(src) }; p }
+        .StrSlice | .SliceSub => reads(true, true)
+        .StrPush { place: p, .. } => { let e = changes(); if p.projections.len() == 0 { e.writes.push(p.root) }; at_place(m, mut k, fx, p, true, e) }
+        .StrFromUtf8Unchecked | .LoadLe => reads(true, true)
+        .BufIntoStr => reads(true, true)
+        .BufStrView { place: p, .. } | .BufSlice { place: p, .. } => at_place(m, mut k, fx, p, false, looks(true))
+        .StoreLe { place: p, .. } | .BufPush { place: p, .. } | .BufTruncate { place: p, .. } | .VolatileZero { place: p } => at_place(m, mut k, fx, p, false, changes())
+        .BufGrowU8 { place: p, used, .. } => { let q = at_place(m, mut k, fx, p, false, changes()); q.hold.push(used); q }
+        .BufCopyBytes { place: p, src, .. } => at_place(m, mut k, fx, p, src is .None, changes())
+        .BufPop { place: p, .. } => at_place(m, mut k, fx, p, false, Eff.all())
+        .BufSet { place: p, .. } => at_place(m, mut k, fx, p, true, changes())
+        .SliceLen { place: p, .. } => at_place(m, mut k, fx, p, false, looks(false))
+        .BufLen { source, .. } => match source { .Place { place: p } => at_place(m, mut k, fx, p, false, looks(false)), .Const => quiet() }
+        .BufGet { dst, source, bounds, .. } => match source {
+            .Place { place: p } => at_place(m, mut k, fx, p, true, looks(checks(bounds)))
+            .Const => reads(copies(m, mut k, reg_ty(fx, dst), i.ownership), checks(bounds))
+        }
+        .BufFilled { elem, .. } | .ArenaAllocSlice { init: elem, .. } => { let p = reads(true, false); if !shareable(m, mut k, reg_ty(fx, elem)) { p.fold = false }; p }
+        .LaneGet { bounds, .. } => traps(checks(bounds))
+        .LaneOp { dst: .Some(_), kind, .. } => match kind {
+            .Load | .LoadSlice => reads(true, true)
+            .Movemask | .Swizzle | .Alignr | .ReduceAdd | .PopCount | .SatAdd | .SatSub | .Madd | .WidenU8 | .WidenI8 | .UDot | .SDot | .UsDot | .Compress => traps(kind is .Alignr)
+            _ => { wild.eff = Eff.none(); wild }
+        }
+        .LaneOp { place: .Some(p), .. } => at_place(m, mut k, fx, p, false, changes())
+        _ => wild
+    }
+}
+
+priv fn call_plan(m: compiler.BirModule, mut k: Mod, fx: Fx, args: Vec<compiler.BirCallArg>, outs: Option<Vec<bool>>) -> Plan {
+    let first = Eff.none(); let more = Eff.all(); let hold: Vec<u32> = []
+    for i in 0..args.len() {
+        match args[i] {
+            .ByValue { reg: r, convention } => if convention is .Inout { hold.push(r) }
+            .ByPlace { place: p, convention } => {
+                first.add(place_eff(m, mut k, fx, p))
+                if convention is .Move && !shareable(m, mut k, compiler.place_ty(fx.f, p)) { first.mem = true }
+                for r in twice(p, convention is .Inout) { hold.push(r) }
+                let writes = match outs { .Some(o) => i < o.len() && o[i], .None => true }
+                if convention is .Inout && writes && p.projections.len() == 0 { more.writes.push(p.root) }
+            }
+        }
+    }
+    let eff = first.clone(); eff.add(more)
+    Plan { fold: true, hold, inside: [], first, eff, later: false }
+}
+
+/// The operands of `op` in the order its text spells them.
+priv fn keys_of(op: compiler.BirOp) -> Vec<Key> {
+    let out: Vec<Key> = []
+    match op {
+        .Call { args, .. } => call_keys(args, mut out)
+        .CallFn { callee, args, .. } => { out.push(.Reg { id: callee }); call_keys(args, mut out) }
+        .LoadPlace { place: p, .. } | .LendPlace { place: p, .. } => place_keys(p, mut out)
+        .TakeSlot { slot: s, .. } => out.push(.Slot { id: s })
+        _ => { let rs: Vec<u32> = []; compiler.op_push_reads(op, mut rs); for r in rs { out.push(.Reg { id: r }) } }
+    }
+    out
+}
+priv fn place_keys(p: compiler.BirPlace, mut out: Vec<Key>) {
+    if p.projections.len() == 0 { out.push(.Slot { id: p.root }) }
+    for r in indexes(p) { out.push(.Reg { id: r }) }
+}
+priv fn call_keys(args: Vec<compiler.BirCallArg>, mut out: Vec<Key>) {
+    for a in args { match a { .ByValue { reg: r, .. } => out.push(.Reg { id: r }), .ByPlace { place: p, .. } => place_keys(p, mut out) } }
+}
+
+/// Writes out the operands that `p` cannot take as text, or whose order would change if it did.
+priv fn prepare(mut fx: Fx, p: Plan, keys: Vec<Key>) {
+    let n = fx.pend.len()
+    if n == 0 { return }
+    // Where the instruction spells each waiting value, `None` where it does not read it.
+    let spot: Vec<Option<u64>> = Vec.filled(n, .None)
+    for i in 0..keys.len() { if waiting(fx, keys[i]) is .Some(j) { spot[j] = .Some(i) } }
+    let out = Vec.filled(n, false)
+    for j in 0..n {
+        let at = spot[j] ?? continue
+        let q = fx.pend[j]
+        let first = p.first.clone()
+        if q.key is .Reg { id } && p.inside.contains(id) { first.trap = false }
+        let held = match q.key { .Reg { id } => p.hold.contains(id), .Slot => false }
+        if p.later || (!q.again && (!p.fold || held)) || clash(q.eff, first) { out[j] = true; continue }
+        for l in j + 1..n {
+            let after = match spot[l] { .Some(b) => b < at, .None => true }
+            if after && clash(q.eff, fx.pend[l].eff) { out[j] = true; break }
+        }
+    }
+    spill(mut fx, move out)
+}

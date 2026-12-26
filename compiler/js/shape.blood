@@ -1,0 +1,250 @@
+/// Statements from a control-flow graph: `if`, `switch` and `while` where the graph nests that way,
+/// a labelled block where it does not.
+namespace blood.js
+
+/// A `for` or `switch` being written.
+@derive(Copy)
+pub struct Frame {
+    pub loops: bool,
+    pub block: u64,
+    /// The block control reaches after it, where that is just the next statement.
+    pub after: Option<u64>,
+    /// Some `break` leaves it.
+    pub left: bool,
+}
+
+/// The statements of one arm, and whether control never reaches past them.
+priv struct Written { priv out: Vec<Stmt>, priv ends: bool }
+
+priv fn jump(mut fx: Fx, s: str) -> bool { put(mut fx, Stmt { text: s.clone(), shape: .Plain }); true }
+
+/// Goes from block `from` to block `id`. `fall` is the block control reaches past the last
+/// statement here. Every function below says whether that point is out of reach.
+priv fn go(m: compiler.BirModule, mut k: Mod, mut fx: Fx, from: u64, id: u32, fall: Option<u64>) -> bool {
+    let to: u64 = for i in 0..fx.f.blocks.len() { if fx.f.blocks[i].id == id { break i } } else { 0 }
+    let here = fx.flow.at[from] ?? 0; let there = fx.flow.at[to] ?? 0
+    let back = there <= here
+    if !back && !fx.flow.is_join[to] { return tree(m, mut k, mut fx, to, fall) }
+    if fall == .Some(to) { return false }
+    let top = fx.frames.len()
+    if top > 0 && fx.frames[top - 1].after == .Some(to) { fx.frames[top - 1].left = true; return jump(mut fx, "break;") }
+    if !back { fx.named.insert("B$to"); return jump(mut fx, "break B$to;") }
+    while top > 0 && !fx.frames[top - 1].loops { top -= 1 }
+    if top > 0 && fx.frames[top - 1].block == to { return jump(mut fx, "continue;") }
+    fx.named.insert("L$to")
+    jump(mut fx, "continue L$to;")
+}
+
+priv fn arm(m: compiler.BirModule, mut k: Mod, mut fx: Fx, from: u64, id: u32, fall: Option<u64>) -> Written {
+    let outer = std.mem.take(mut fx.out)
+    let ends = go(m, mut k, mut fx, from, id, fall)
+    let out = fx.out.clone(); fx.out = outer
+    Written { out, ends }
+}
+
+pub fn tree(m: compiler.BirModule, mut k: Mod, mut fx: Fx, b: u64, fall: Option<u64>) -> bool {
+    if !fx.flow.is_loop[b] { return rest(m, mut k, mut fx, b, fall) }
+    let outer = std.mem.take(mut fx.out)
+    fx.frames.push(Frame { loops: true, block: b, after: fall, left: false })
+    let _ = rest(m, mut k, mut fx, b, .Some(b))
+    let left = fx.frames[fx.frames.len() - 1].left
+    fx.frames.truncate(fx.frames.len() - 1)
+    let body = fx.out.clone(); fx.out = outer
+    let head = "for (;;)"
+    let from: u64 = 0
+    if body.len() > 1 && body[body.len() - 1].text == "continue;" { body.truncate(body.len() - 1) }
+    if body.len() > 0 && body[0].shape is .Guard { cond, body: only, .. } && only.len() == 1 && only[0].text == "break;" { head = "while (${bare(negated(cond))})"; from = 1 }
+    let texts = [body[i].text.clone() for i in from..body.len()]
+    let label = if fx.named.contains("L$b") { "L$b: " } else { "" }
+    put(mut fx, Stmt { text: "$label$head ${braced(texts, texts.len() == 0 || declares(body))}", shape: .Plain })
+    !left
+}
+
+/// Block `b` and every block it dominates.
+priv fn rest(m: compiler.BirModule, mut k: Mod, mut fx: Fx, b: u64, fall: Option<u64>) -> bool {
+    let block = fx.f.blocks[b].clone()
+    resume(mut fx, b)
+    for i in 0..block.insts.len() { fx.here = b; fx.step = i; step(m, mut k, mut fx, block.insts[i]) }
+    for s in fx.plan.opens[b].clone() { put(mut fx, Stmt { text: "let ${slot_name(s)};", shape: .Let { name: slot_name(s) } }) }
+    nest(m, mut k, mut fx, b, 0, block.term, fall)
+}
+
+/// The end of block `b` inside its joins from `i` on, each followed by the block it leads to.
+priv fn nest(m: compiler.BirModule, mut k: Mod, mut fx: Fx, b: u64, i: u64, term: compiler.BirTerminator, fall: Option<u64>) -> bool {
+    if i == fx.flow.joins[b].len() { return finish(m, mut k, mut fx, b, term, fall) }
+    let j = fx.flow.joins[b][i]
+    let outer = std.mem.take(mut fx.out)
+    // An `if` that fills a slot declared just before needs to see that declaration.
+    if fall != .Some(j) { while outer.len() > 0 && outer[outer.len() - 1].shape is .Let { .. } { fx.out.push(outer.pop() catch { std.NotFound { .. } => break }) } }
+    let _ = nest(m, mut k, mut fx, b, i + 1, term, .Some(j))
+    let inner = std.mem.take(mut fx.out)
+    if fx.named.contains("B$j") { inner = unlabelled(mut fx, move inner, "break B$j;") }
+    fx.out = outer
+    if inner.any(|s| s.text.contains("break B$j;")) {
+        let body: Vec<Stmt> = []
+        for s in inner {
+            // A declaration must stay outside the braces, where the blocks after them can see it.
+            match s.shape {
+                .Let => put(mut fx, s.clone())
+                .Set { slot: to, value, .. } if s.text.starts_with("let ") => {
+                    put(mut fx, Stmt { text: "let ${slot_name(to)};", shape: .Let { name: slot_name(to) } })
+                    body.push(Stmt { text: "${slot_name(to)} = ${bare(value)};", shape: s.shape.clone() })
+                }
+                _ => body.push(s.clone())
+            }
+        }
+        put(mut fx, Stmt { text: "B$j: ${braced([s.text.clone() for s in body], true)}", shape: .Plain })
+    } else { for s in inner { put(mut fx, s.clone()) } }
+    tree(m, mut k, mut fx, j, fall)
+}
+
+/// `list`, which `leave` jumps to the end of, with `if (c) { x; leave } rest` as `if (c) { x } else { rest }`.
+priv fn unlabelled(mut fx: Fx, move list: Vec<Stmt>, leave: str) -> Vec<Stmt> {
+    while true {
+        let at: Option<u64> = .None
+        for i in 0..list.len() { if list[i].shape is .Guard { body, .. } && body[body.len() - 1].text == leave { at = .Some(i) } }
+        let g = at ?? break
+        let .Guard { cond, eff, body } = list[g].shape.clone() else { break }
+        let yes = Written { out: [body[i].clone() for i in 0..body.len() - 1], ends: false }
+        let no = [list[i].clone() for i in g + 1..list.len()]
+        let ends = no.len() > 0 && leaves(no[no.len() - 1].text)
+        fx.out = [list[i].clone() for i in 0..g]
+        let _ = either(mut fx, cond, eff, yes, Written { out: no, ends })
+        list = fx.out.clone()
+    }
+    list
+}
+priv fn leaves(s: str) -> bool { s.starts_with("return") || s.starts_with("break ") || s == "break;" || s.starts_with("continue") || s.starts_with("trap(") }
+
+/// A slot that the statement just written fills, and that block `b` alone reads, waits like a register.
+priv fn resume(mut fx: Fx, b: u64) {
+    let n = fx.out.len()
+    if n == 0 { return }
+    let .Set { slot: s, value, eff } = fx.out[n - 1].shape.clone() else { return }
+    if !fx.out[n - 1].text.starts_with("let ") || fx.plan.joined[s.to_u64()] != .Some(b) { return }
+    fx.out.truncate(n - 1)
+    fx.pend.push(Pend { key: .Slot { id: s }, text: value, again: false, eff })
+}
+
+priv fn operand(mut fx: Fx, r: u32, move first: Eff) -> str {
+    prepare(mut fx, Plan { fold: true, hold: [], inside: [], first, eff: Eff.none(), later: false }, [.Reg { id: r }])
+    fx.cur = Eff.none()
+    let x = reg(mut fx, r)
+    settle(mut fx, Eff.all())
+    fx.pend = []
+    x
+}
+
+priv fn finish(m: compiler.BirModule, mut k: Mod, mut fx: Fx, b: u64, term: compiler.BirTerminator, fall: Option<u64>) -> bool {
+    match term {
+        .Jump { target } => { settle(mut fx, Eff.all()); fx.pend = []; go(m, mut k, mut fx, b, target, fall) }
+        .Branch { cond, then_bb, else_bb, .. } => {
+            let c = operand(mut fx, cond, Eff.none())
+            let e = fx.cur.clone(); fx.cur = Eff.none()
+            let yes = arm(m, mut k, mut fx, b, then_bb, fall); let no = arm(m, mut k, mut fx, b, else_bb, fall)
+            either(mut fx, c, e, yes, no)
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            let x = operand(mut fx, discr, Eff.none())
+            let e = fx.cur.clone(); fx.cur = Eff.none()
+            // A tag that no other case could hold leaves the default out of reach.
+            let full = fx.tags[discr.to_u64()] == cases.len() && cases.len() > 0
+            if cases.len() == 1 && !full || cases.len() == 2 && full {
+                let c = "($x === ${scalar_lit(discr_ty, cases[0].case)})"
+                let yes = arm(m, mut k, mut fx, b, cases[0].block, fall)
+                let no = arm(m, mut k, mut fx, b, if full { cases[1].block } else { default_bb }, fall)
+                return either(mut fx, c, e, yes, no)
+            }
+            cases_of(m, mut k, mut fx, b, x, [("case ${bare(scalar_lit(discr_ty, c.case))}:", c.block) for c in cases], if full { .None } else { .Some(default_bb) }, fall)
+        }
+        .Return { value, .. } => {
+            let first = Eff.none()
+            for o in fx.outs { if o { first.act = true } }
+            prepare(mut fx, Plan { fold: true, hold: [], inside: [], first, eff: Eff.none(), later: false }, [.Reg { id: value }])
+            fx.cur = Eff.none()
+            let v = kept(m, mut k, mut fx, value, .Unsaid)
+            settle(mut fx, Eff.all()); fx.pend = []
+            for i in 0..fx.outs.len() { if fx.outs[i] { put(mut fx, Stmt { text: "o$i = ${slot_name(fx.f.params[i].slot)};", shape: .Plain }) } }
+            put(mut fx, if v == "undefined" { Stmt { text: "return;", shape: .Plain } } else { Stmt { text: "return ${bare(v)};", shape: .Return { value: v } } })
+            true
+        }
+        .Trap { kind, .. } => { settle(mut fx, Eff.all()); fx.pend = []; jump(mut fx, "trap(${compiler.trap_code(kind)});") }
+        .Interrupt => { settle(mut fx, Eff.all()); fx.pend = []; jump(mut fx, "trap(8);") }
+    }
+}
+
+priv fn size(s: Vec<Stmt>) -> u64 { let n: u64 = 0; for x in s { n += x.text.len() }; n }
+
+/// `yes` where `c` holds and `no` where it does not. `e` is what evaluating `c` touches.
+priv fn either(mut fx: Fx, c: str, e: Eff, yes: Written, no: Written) -> bool {
+    if yes.out.len() == 0 && no.out.len() == 0 {
+        if e.act || e.trap || e.set { put(mut fx, Stmt { text: "$c;", shape: .Plain }) }
+        return yes.ends && no.ends
+    }
+    if yes.out.len() == 1 && no.out.len() == 1 {
+        if yes.out[0].shape is .Set { slot: to, value: x, eff: ex } && no.out[0].shape is .Set { slot: also, value: y, eff: ey } && to == also {
+            let all = e.clone(); all.add(ex); all.add(ey)
+            set(mut fx, to, chosen(c, x, y), all)
+            return false
+        }
+        if yes.out[0].shape is .Return { value: x } && no.out[0].shape is .Return { value: y } {
+            let v = chosen(c, x, y)
+            put(mut fx, Stmt { text: "return ${bare(v)};", shape: .Return { value: v } })
+            return true
+        }
+        if yes.ends && no.ends && yes.out[0].text == no.out[0].text && !(e.act || e.trap || e.set) { put(mut fx, yes.out[0].clone()); return true }
+    }
+    if yes.ends && (!no.ends || size(yes.out) <= size(no.out)) {
+        guard(mut fx, c, e, yes.out.clone())
+        for s in no.out { put(mut fx, s.clone()) }
+        return no.ends
+    }
+    if no.ends {
+        guard(mut fx, negated(c), e, no.out.clone())
+        for s in yes.out { put(mut fx, s.clone()) }
+        return yes.ends
+    }
+    if no.out.len() == 0 { guard(mut fx, c, e, yes.out.clone()); return false }
+    if yes.out.len() == 0 { guard(mut fx, negated(c), e, no.out.clone()); return false }
+    // An `if` without braces would take the `else` for its own.
+    let then = if yes.out.len() == 1 && yes.out[0].text.starts_with("if ") { "{\n${yes.out[0].text}\n}" } else { block_of(yes.out) }
+    put(mut fx, Stmt { text: "if (${bare(c)}) $then else ${block_of(no.out)}", shape: .Plain })
+    false
+}
+
+priv fn cases_of(m: compiler.BirModule, mut k: Mod, mut fx: Fx, b: u64, x: str, move rows: Vec<(str, u32)>, last: Option<u32>, fall: Option<u64>) -> bool {
+    fx.frames.push(Frame { loops: false, block: b, after: fall, left: false })
+    let arms: Vec<(str, Written)> = []
+    for i in 0..rows.len() {
+        let final = i + 1 == rows.len() && last is .None
+        let w = arm(m, mut k, mut fx, b, rows[i].1, if final { fall } else { .None })
+        arms.push((if final { "default:" } else { rows[i].0.clone() }, w))
+    }
+    if last is .Some(d) { arms.push(("default:", arm(m, mut k, mut fx, b, d, fall))) }
+    let left = fx.frames[fx.frames.len() - 1].left
+    fx.frames.truncate(fx.frames.len() - 1)
+    let out = "switch (${bare(x)}) {\n"
+    let ends = arms[arms.len() - 1].1.ends
+    for i in 0..arms.len() {
+        let (head, w) = arms[i]
+        // The next arm does the same: share its body.
+        if i + 1 < arms.len() && w.ends && arms[i + 1].1.ends && block_of(w.out) == block_of(arms[i + 1].1.out) { out.push("$head\n"); continue }
+        if w.out.len() == 0 { if i + 1 < arms.len() { out.push("$head\n") }; continue }
+        out.push(if declares(w.out) { "$head ${block_of(w.out)}\n" } else { "$head\n${std.text.join([s.text.clone() for s in w.out], "\n")}\n" })
+    }
+    out.push("}")
+    put(mut fx, Stmt { text: out, shape: .Plain })
+    ends && !left
+}
+
+/// `text` with each line indented by the braces around it.
+pub fn indented(text: str) -> str {
+    let out = ""; let depth: u64 = 0
+    for l in text.lines() {
+        if l.starts_with("}") && depth > 0 { depth -= 1 }
+        for _ in 0..depth { out.push(" ") }
+        out.push(l); out.push("\n")
+        if l.ends_with("{") { depth += 1 }
+    }
+    out
+}

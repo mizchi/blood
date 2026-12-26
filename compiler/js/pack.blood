@@ -1,0 +1,102 @@
+/// The whole program's text: one copy of functions that say the same, and no runtime nobody calls.
+namespace blood.js
+
+priv fn word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' }
+
+/// Where each name in `text` starts and ends.
+priv fn names_of(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []; let i: u64 = 0
+    while i < text.len() {
+        if !word(text.byte(i)) { i += 1; continue }
+        let from = i
+        while i < text.len() && word(text.byte(i)) { i += 1 }
+        out.push((from, i))
+    }
+    out
+}
+
+priv fn renamed(text: str, to: Map<str, str>) -> str {
+    let out = ""; let done: u64 = 0
+    for (from, end) in names_of(text) {
+        let n = to.get_cloned(text[from..end].clone()) ?? continue
+        out.push(text[done..from]); out.push(n)
+        done = end
+    }
+    out.push(text[done..])
+    out
+}
+
+/// One top-level declaration.
+pub struct Decl { pub name: str, pub text: str }
+
+/// Keeps one of each group of functions with equal bodies, until none are left to join: two callers
+/// become equal once their callees are one. `tail` is what follows the declarations.
+pub fn joined_copies(move decls: Vec<Decl>, mut tail: str) -> Vec<Decl> {
+    let now = decls
+    while true {
+        let first: Map<str, str> = Map.new(); let to: Map<str, str> = Map.new()
+        let kept: Vec<Decl> = []
+        for d in now {
+            let own: Map<str, str> = Map.new(); own.insert(d.name.clone(), "@")
+            let key = renamed(d.text, own)
+            match first.get_cloned(key) {
+                .Some(n) => to.insert(d.name.clone(), n)
+                .None => { first.insert(key, d.name.clone()); kept.push(d.clone()) }
+            }
+        }
+        if to.len() == 0 { return kept }
+        now = [Decl { name: d.name.clone(), text: renamed(d.text, to) } for d in kept]
+        tail = renamed(tail, to)
+    }
+    now
+}
+
+priv fn starts_decl(l: str) -> bool {
+    for w in ["function ", "const ", "let ", "class "] { if l.starts_with(w) { return true } }
+    false
+}
+
+/// The names a line that starts a declaration gives.
+pub fn declared(l: str) -> Vec<str> {
+    let at = names_of(l)
+    if l.starts_with("function ") || l.starts_with("class ") { return [l[at[1].0..at[1].1].clone()] }
+    let out: Vec<str> = []
+    let depth: u64 = 0; let fresh = true; let done: u64 = 0
+    for (from, end) in at {
+        for i in done..from {
+            let c = l.byte(i)
+            if c == '(' || c == '[' || c == '{' { depth += 1 }
+            else if c == ')' || c == ']' || c == '}' { if depth > 0 { depth -= 1 } }
+            else if c == ',' && depth == 0 { fresh = true }
+        }
+        done = end
+        if done <= 5 || !fresh || depth > 0 { continue }
+        out.push(l[from..end].clone()); fresh = false
+    }
+    out
+}
+
+/// The parts of `runtime` that `program` reaches, without their comments.
+pub fn reached_runtime(runtime: str, program: str) -> str {
+    let parts: Vec<str> = []; let owner: Map<str, u64> = Map.new()
+    let head = ""
+    for l in runtime.lines() {
+        if l.starts_with("//") || l.trim().len() == 0 { continue }
+        if starts_decl(l) {
+            for n in declared(l) { owner.insert(n.clone(), parts.len()) }
+            parts.push("$l\n")
+        } else if parts.len() == 0 { head.push("$l\n") } else { parts[parts.len() - 1].push("$l\n") }
+    }
+    let keep = Vec.filled(parts.len(), false)
+    let work: Vec<str> = [program.clone()]
+    while work.len() > 0 {
+        let text = work.pop() catch { std.NotFound { .. } => break }
+        for (from, end) in names_of(text) {
+            let i = owner.get_cloned(text[from..end].clone()) ?? continue
+            if !keep[i] { keep[i] = true; work.push(parts[i].clone()) }
+        }
+    }
+    let out = head
+    for i in 0..parts.len() { if keep[i] { out.push(parts[i]) } }
+    out
+}

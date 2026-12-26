@@ -1,0 +1,119 @@
+/// Where each slot of a function is declared, and which slots are only names for a value.
+namespace blood.js
+
+pub struct SlotPlan {
+    /// The text a slot always reads as: another name, a literal, or nothing at all.
+    pub alias: Vec<Option<str>>,
+    /// Stored at most once, and never named by a closure: every read sees that one value.
+    pub steady: Vec<bool>,
+    /// Steady, and read once in the block that stores it.
+    pub once: Vec<bool>,
+    /// The block that holds the only read, of a slot that several stores may fill.
+    pub joined: Vec<Option<u64>>,
+    /// Something else names the slot and may change it, so a read of it is a read of memory.
+    pub shared: Vec<bool>,
+    /// The store (block, instruction) that declares the slot.
+    pub decl: Vec<Option<(u64, u64)>>,
+    /// Slots each block declares empty before it ends.
+    pub opens: Vec<Vec<u32>>,
+    /// Slots declared at the top of the function.
+    pub top: Vec<u32>,
+}
+
+@derive(Copy)
+priv enum Touch { Store, Rebind, Read }
+@derive(Copy)
+priv struct Access { priv block: u64, priv inst: u64, priv touch: Touch, priv plain: bool }
+
+priv fn whole_slot(p: compiler.BirPlace, s: u32) -> bool { p.root == s && p.projections.len() == 0 }
+
+/// How `op` uses slot `s`, which it names.
+priv fn touch_of(m: compiler.BirModule, k: Mod, f: compiler.BirFunction, op: compiler.BirOp, s: u32) -> (Touch, bool) {
+    match op {
+        .StorePlace { place: p, .. } => (if whole_slot(p, s) { .Store } else { .Read }, false)
+        .StrPush { place: p, .. } => (if whole_slot(p, s) { .Rebind } else { .Read }, false)
+        .SwapPlaces { a, b } => (if whole_slot(a, s) || whole_slot(b, s) { .Rebind } else { .Read }, false)
+        .LendPlace { place: p, dst } => {
+            let mutable = m.types[f.reg_types[dst.to_u64()].to_u64()] is .Mut
+            (if mutable && whole_slot(p, s) { .Rebind } else { .Read }, !mutable && whole_slot(p, s))
+        }
+        .LoadPlace { place: p, .. } => (.Read, whole_slot(p, s))
+        .TakeSlot { .. } => (.Read, true)
+        .Call { callee, args, .. } => call_touch(args, s, k.outs.get_cloned(callee), true)
+        .CallFn { args, .. } => call_touch(args, s, .None, true)
+        .MakeStackFn { captures, .. } => call_touch(captures, s, .None, false)
+        _ => (.Read, false)
+    }
+}
+
+priv fn call_touch(args: Vec<compiler.BirCallArg>, s: u32, outs: Option<Vec<bool>>, plain: bool) -> (Touch, bool) {
+    let ok = plain; let times: u64 = 0
+    for i in 0..args.len() {
+        if args[i] is .ByPlace { place: p, convention } && p.root == s {
+            times += 1
+            let writes = match outs { .Some(o) => i < o.len() && o[i], .None => true }
+            if convention is .Inout {
+                if writes && p.projections.len() == 0 { return (.Rebind, false) }
+                ok = false
+            }
+            if p.projections.len() > 0 { ok = false }
+        }
+    }
+    (.Read, ok && times == 1)
+}
+
+pub fn plan_slots(m: compiler.BirModule, k: Mod, f: compiler.BirFunction, flow: Flow) -> SlotPlan {
+    let n = f.slots.len()
+    let all: Vec<Vec<Access>> = [[] for _ in 0..n]
+    let shared = Vec.filled(n, false)
+    for bi in 0..f.blocks.len() {
+        if flow.at[bi] is .None { continue }
+        for ii in 0..f.blocks[bi].insts.len() {
+            let op = f.blocks[bi].insts[ii].op
+            if op is .DropSlot { continue }
+            match op {
+                .MakeStackFn { captures, .. } => for a in captures { if a is .ByPlace { place: p, convention: .Inout } { shared[p.root.to_u64()] = true } }
+                .LendPlace { place: p, dst } if m.types[f.reg_types[dst.to_u64()].to_u64()] is .Mut => { shared[p.root.to_u64()] = true }
+                _ => ()
+            }
+            let ids = compiler.local_operands(op)
+            let seen: Vec<u32> = []
+            for list in [ids.slots, ids.writes] {
+                for s in list {
+                    if seen.contains(s) { continue }
+                    seen.push(s)
+                    let (touch, plain) = touch_of(m, k, f, op, s)
+                    all[s.to_u64()].push(Access { block: bi, inst: ii, touch, plain })
+                }
+            }
+        }
+    }
+    let param = Vec.filled(n, false)
+    for p in f.params { param[p.slot.to_u64()] = true }
+    let plan = SlotPlan { alias: Vec.filled(n, .None), steady: Vec.filled(n, false), once: Vec.filled(n, false), joined: Vec.filled(n, .None), shared, decl: Vec.filled(n, .None), opens: [[] for _ in 0..f.blocks.len()], top: [] }
+    for s in 0..n {
+        if m.types[f.slots[s].ty.to_u64()] is .Unit { plan.alias[s] = .Some("undefined"); continue }
+        let at = all[s]
+        let stores: u64 = 0; let rebinds: u64 = 0; let reads: u64 = 0
+        for a in at { match a.touch { .Store => { stores += 1 }, .Rebind => { rebinds += 1 }, .Read => { reads += 1 } } }
+        if param[s] { plan.steady[s] = stores == 0 && rebinds == 0 && !plan.shared[s]; continue }
+        if at.len() == 0 { continue }
+        if reads == 1 && rebinds == 0 && !plan.shared[s] { for a in at { if a.touch is .Read && a.plain { plan.joined[s] = .Some(a.block) } } }
+        // The one block every use passes through.
+        let home = flow.at[at[0].block] ?? 0
+        for a in at { home = meet(flow.idom, home, flow.at[a.block] ?? 0) }
+        let b = flow.order[home]
+        let first: Option<Access> = .None
+        for a in at { if a.block == b && first is .None { first = .Some(a) } }
+        match first {
+            .None => plan.opens[b].push(s.to_u32())
+            .Some(a) if a.touch is .Store => {
+                plan.decl[s] = .Some((a.block, a.inst))
+                plan.steady[s] = stores == 1 && rebinds == 0 && !plan.shared[s]
+                plan.once[s] = plan.steady[s] && reads == 1 && at.len() == 2 && at[1].block == b && at[1].plain
+            }
+            .Some(_) => plan.top.push(s.to_u32())
+        }
+    }
+    plan
+}

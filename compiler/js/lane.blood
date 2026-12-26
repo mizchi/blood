@@ -19,35 +19,42 @@ priv fn lanes_of(m: compiler.BirModule, ty: u32) -> Option<Lanes> {
 /// `op` over the lanes of `a` and `b` (`one_b`: one amount for every lane), or `None` where one lane has no JavaScript.
 pub fn lane_binary(m: compiler.BirModule, ty: u32, op: compiler.BirBinOp, a: str, b: str, one_b: bool) -> Option<str> {
     let l = lanes_of(m, ty) ?? return .None
-    let one: Option<str> = match l.scalar {
-        .Some(s) => binary(s, op, "x", "y")
-        .None => match op { .Eq => .Some("x === y"), .Ne | .BitXor => .Some("x !== y"), .BitOr => .Some("x || y"), .BitAnd => .Some("x && y"), _ => .None }
+    let named: Option<str> = match op {
+        .Eq => .Some("eq"), .Ne => .Some("ne"), .Lt => .Some("lt"), .Le => .Some("le"), .Gt => .Some("gt"), .Ge => .Some("ge")
+        .BitXor if l.scalar is .None => .Some("ne"), .BitOr if l.scalar is .None => .Some("either"), .BitAnd if l.scalar is .None => .Some("both")
+        _ => .None
     }
-    match one { .Some(x) => .Some(if one_b { "lanes1($a, $b, (x, y) => $x)" } else { "lanes($a, $b, (x, y) => $x)" }), .None => .None }
+    let one: Option<str> = match (named, l.scalar) { (.Some(f), _) => .Some(f), (.None, .Some(s)) => match binary(s, op, "x", "y") { .Some(x) => .Some("(x, y) => ${bare(x)}"), .None => .None }, _ => .None }
+    let f = one ?? return .None
+    // One value in every lane needs no second vector.
+    let fill = "new Array(${l.width}).fill("
+    if one_b { .Some("lanes1(${bare(a)}, ${bare(b)}, $f)") }
+    else if b.starts_with(fill) && b.ends_with(")") && unit_end(b, fill.len(), ')') == b.len() - 1 { .Some("lanes1(${bare(a)}, ${bare(b[fill.len()..b.len() - 1].clone())}, $f)") }
+    else { .Some("lanes(${bare(a)}, ${bare(b)}, $f)") }
 }
 
 pub fn lane_unary(m: compiler.BirModule, ty: u32, op: compiler.BirUnaryOp, a: str) -> Option<str> {
     let l = lanes_of(m, ty) ?? return .None
     let one: Option<str> = match l.scalar { .Some(s) => unary(s, op, "x"), .None => if op is .BoolNot { .Some("!x") } else { .None } }
-    match one { .Some(x) => .Some("$a.map((x) => $x)"), .None => .None }
+    match one { .Some(x) => .Some("$a.map((x) => ${bare(x)})"), .None => .None }
 }
 
 pub fn lane_width(m: compiler.BirModule, ty: u32) -> u64 { match lanes_of(m, ty) { .Some(l) => l.width, .None => 0 } }
 
-/// A vector operation with a result, over arguments already spelled. `at` is the first argument as
-/// the `array, start, length` a load reads.
-pub fn lane_op(m: compiler.BirModule, ty: u32, kind: compiler.LaneOpKind, args: Vec<str>, at: str) -> Option<str> {
+/// A vector operation with a result, over arguments already spelled.
+pub fn lane_op(m: compiler.BirModule, ty: u32, kind: compiler.LaneOpKind, args: Vec<str>) -> Option<str> {
     let l = lanes_of(m, ty) ?? return .None
     let w = l.width
     let bytes = match l.scalar { .Some(s) => compiler.bit_width(s) / 8, .None => 1 }
     match kind {
-        .LoadSlice => .Some("laneload($at, ${args[1]}, $w)")
+        .LoadSlice => .Some("laneload(${args[0]}, ${args[1]}, $w)")
         .Load => match l.scalar {
-            .Some(.F64) => .Some("laneloadle($at, ${args[1]}, $w, 8, u64asf64)")
-            .Some(.F32) => .Some("laneloadle($at, ${args[1]}, $w, 4, u32asf32)")
+            .Some(.F64) => .Some("laneloadle(${args[0]}, ${args[1]}, $w, 8, u64asf64)")
+            .Some(.F32) => .Some("laneloadle(${args[0]}, ${args[1]}, $w, 4, u32asf32)")
             .Some(.F16) => .None
-            .Some(s) => .Some("laneloadle($at, ${args[1]}, $w, $bytes, (x) => ${if s is .U64 { "x" } else if s is .I64 { "bitsi64(x)" } else { cut(s, "x") }})")
-            .None => .Some("laneloadle($at, ${args[1]}, $w, 1, (x) => x !== 0)")
+            .Some(.U8) => .Some("laneload(${args[0]}, ${args[1]}, $w)")
+            .Some(s) => .Some("laneloadle(${args[0]}, ${args[1]}, $w, $bytes, (x) => ${if s is .U64 { "x" } else if s is .I64 { "bitsi64(x)" } else { cut(s, "x") }})")
+            .None => .Some("laneloadle(${args[0]}, ${args[1]}, $w, 1, (x) => x !== 0)")
         }
         .Movemask => .Some("movemask(${args[0]})")
         .Select => .Some("${args[0]}.map((x, i) => x ? ${args[1]}[i] : ${args[2]}[i])")

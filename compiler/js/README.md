@@ -28,6 +28,21 @@ bir-js app.bir > app.js && node app.js
 An operation with no JavaScript is listed on stderr and throws `Gap` when reached. The target is
 pruned as `wasm32-wasip1`. `std.perf.steps()` answers 1, which picks std's paths without raw memory.
 
+## How the text stays small
+
+BIR has one instruction per step. Printing each as a statement made the Markdown example 2.6 MB, so
+the emitter puts the source's shape back:
+
+- `fold.blood`, `plan.blood`: a value read once waits as text and is written inside its reader,
+  unless something in between could change it.
+- `slots.blood`: a slot stored once is a `const`, or only another name for its value.
+- `shape.blood`: `if`, `switch`, `while`, `&&`, `||` and `? :` from the block graph. A labelled block
+  is left only where the graph does not nest.
+- `pack.blood`: functions with equal text are written once, and so is only the runtime that is used.
+- A table of bytes is written as a string where that is shorter.
+
+The Markdown example is then 589 KB, or 335 KB after terser. About a third of that is tables.
+
 ## Limits
 
 - 64-bit arithmetic beyond 2^53 goes through BigInt, so hashing (and so `Map`) is slow.

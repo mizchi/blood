@@ -10,6 +10,9 @@ pub struct Flow {
     pub is_join: Vec<bool>,
     pub is_loop: Vec<bool>,
     pub nests: bool,
+    /// Blocks by reverse postorder number, and the number of each one's immediate dominator.
+    pub order: Vec<u64>,
+    pub idom: Vec<u64>,
 }
 
 pub fn flow_of(f: compiler.BirFunction) -> Flow {
@@ -86,7 +89,7 @@ pub fn flow_of(f: compiler.BirFunction) -> Flow {
         let i = order.len() - 1 - j
         if i > 0 && is_join[order[i]] { joins[order[idom[i]]].push(order[i]) }
     }
-    Flow { at, joins, is_join, is_loop, nests }
+    Flow { at, joins, is_join, is_loop, nests, order, idom }
 }
 
 priv fn meet(idom: Vec<u64>, a: u64, b: u64) -> u64 {

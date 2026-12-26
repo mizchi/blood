@@ -5,46 +5,42 @@ namespace blood.js
 pub struct Fx {
     pub f: compiler.BirFunction,
     pub flow: Flow,
-    /// How often each register is read.
+    pub plan: SlotPlan,
+    /// How often each register is read, and how often it still will be.
     pub uses: Vec<u32>,
-    /// A register spelled in place of its name: a literal or a constant.
+    pub left: Vec<u32>,
+    /// A register spelled in place of its name: a literal, a constant, or another name for good.
     pub text: Vec<Option<str>>,
-    /// Whether each register is defined and read in one block, so `const` can declare it there.
+    /// Whether each register is defined and read in one block.
     pub local: Vec<bool>,
+    /// Whether each register has one definition.
+    pub once: Vec<bool>,
+    /// Whether each register is of type `()`.
+    pub unit: Vec<bool>,
     /// Whether each register's value is this function's alone when it is first read.
     pub fresh: Vec<bool>,
     /// The register names a constant, which every reader shares.
     pub baked: Vec<bool>,
+    /// How many tags the enum has whose tag the register holds, else 0.
+    pub tags: Vec<u64>,
     /// Whether some instruction changes each slot's value in place, below its root.
     pub inner: Vec<bool>,
     pub outs: Vec<bool>,
-    pub out: str,
-    pub depth: u64,
+    /// The statements of the block being written, and the values waiting to go into one.
+    pub out: Vec<Stmt>,
+    pub pend: Vec<Pend>,
+    /// What the instruction being written touches, with every operand it has taken.
+    pub cur: Eff,
+    /// The block and instruction being written.
+    pub here: u64,
+    pub step: u64,
+    pub frames: Vec<Frame>,
+    /// Blocks some jump names by label.
+    pub named: Set<str>,
 }
 
-priv fn line(mut fx: Fx, s: str) {
-    for _ in 0..fx.depth { fx.out.push("  ") }
-    fx.out.push(s); fx.out.push("\n")
-}
-priv fn open(mut fx: Fx, s: str) { line(mut fx, s); fx.depth += 1 }
-priv fn close(mut fx: Fx, s: str) { fx.depth -= 1; line(mut fx, s) }
-
-pub fn slot_name(f: compiler.BirFunction, slot: u32) -> str { "${ident(f.slots[slot.to_u64()].name)}_$slot" }
-
-priv fn reg(fx: Fx, r: u32) -> str {
-    match fx.text[r.to_u64()] { .Some(t) => t.clone(), .None => "r$r" }
-}
+pub fn slot_name(s: u32) -> str { "v$s" }
 priv fn reg_ty(fx: Fx, r: u32) -> u32 { fx.f.reg_types[r.to_u64()] }
-
-/// Defines `r` as `x`. A result nobody reads runs only for its effects.
-priv fn def(mut fx: Fx, r: u32, x: str) {
-    let i = r.to_u64()
-    if fx.uses[i] == 0 { line(mut fx, "$x;") }
-    else if fx.local[i] { line(mut fx, "const r$r = $x;") }
-    else { line(mut fx, "r$r = $x;") }
-}
-/// Defines `r` as `x`, which has no effect, so an unread one is not written at all.
-priv fn pure(mut fx: Fx, r: u32, x: str) { if fx.uses[r.to_u64()] > 0 { def(mut fx, r, x) } }
 
 /// Whether `ty`'s values have one owner, so the ownership rows say where each is copied.
 priv fn owned(m: compiler.BirModule, k: Mod, ty: u32) -> bool {
@@ -72,8 +68,8 @@ priv fn taking_of(own: Option<compiler.OwnershipOp>) -> Taking {
 }
 
 /// Register `r` as a value the reader may keep and change.
-priv fn kept(m: compiler.BirModule, mut k: Mod, fx: Fx, r: u32, own: Taking) -> str {
-    let x = reg(fx, r); let ty = reg_ty(fx, r)
+priv fn kept(m: compiler.BirModule, mut k: Mod, mut fx: Fx, r: u32, own: Taking) -> str {
+    let x = reg(mut fx, r); let ty = reg_ty(fx, r)
     if shareable(m, mut k, ty) { return x }
     if own is .Copies || fx.baked[r.to_u64()] { return copied(m, mut k, ty, x) }
     if owned(m, k, ty) { return x }
@@ -82,8 +78,8 @@ priv fn kept(m: compiler.BirModule, mut k: Mod, fx: Fx, r: u32, own: Taking) -> 
 
 priv fn strip_view(m: compiler.BirModule, ty: u32) -> u32 { match m.types[ty.to_u64()] { .View { elem } => elem, _ => ty } }
 
-/// `i` checked against `n`, as a statement before the use.
-priv fn check(mut fx: Fx, i: str, n: str, b: compiler.Bounds) { if b is .Checked { line(mut fx, "if (!($i < $n)) trap(3);") } }
+/// Index `i`, checked against length `n` where `b` asks for it.
+priv fn within(i: str, n: str, b: compiler.Bounds) -> str { if b is .Checked { "ck(${bare(i)}, $n)" } else { bare(i) } }
 
 /// Length of the sequence `x` of type `ty`.
 priv fn length(m: compiler.BirModule, ty: u32, x: str) -> str { if m.types[ty.to_u64()] is .Slice { "$x.n" } else { "$x.length" } }
@@ -93,7 +89,7 @@ priv fn item(m: compiler.BirModule, ty: u32, x: str, i: str) -> str {
 
 /// The JavaScript reference `place` names, with its bounds checks written first.
 priv fn place(m: compiler.BirModule, mut k: Mod, mut fx: Fx, p: compiler.BirPlace) -> str {
-    let x = slot_name(fx.f, p.root)
+    let x = slot(mut fx, p.root)
     let ty = fx.f.slots[p.root.to_u64()].ty
     for hop in p.projections {
         match hop {
@@ -115,9 +111,7 @@ priv fn place(m: compiler.BirModule, mut k: Mod, mut fx: Fx, p: compiler.BirPlac
             }
             .Index { index, bounds, .. } => {
                 ty = strip_view(m, ty)
-                let i = reg(fx, index)
-                check(mut fx, i, length(m, ty, x), bounds)
-                x = item(m, ty, x, i)
+                x = item(m, ty, x, within(reg(mut fx, index), length(m, ty, x), bounds))
             }
             .UnionField => { x = gap(mut k, "union field") }
         }
@@ -138,8 +132,8 @@ priv fn pass(m: compiler.BirModule, mut k: Mod, mut fx: Fx, args: Vec<compiler.B
         let at = first + i
         match args[i] {
             .ByValue { reg: r, convention } => {
-                vals.push(if convention is .Move { kept(m, mut k, fx, r, .Unsaid) } else { reg(fx, r) })
-                if convention is .Inout && m.types[reg_ty(fx, r).to_u64()] is .Mut { back.push("${reg(fx, r)}.v = o$at;") }
+                vals.push(if convention is .Move { kept(m, mut k, mut fx, r, .Unsaid) } else { reg(mut fx, r) })
+                if convention is .Inout && m.types[reg_ty(fx, r).to_u64()] is .Mut { back.push("${reg(mut fx, r)}.v = o$at;") }
             }
             .ByPlace { place: p, convention } => {
                 let x = place(m, mut k, mut fx, p)
@@ -153,7 +147,7 @@ priv fn pass(m: compiler.BirModule, mut k: Mod, mut fx: Fx, args: Vec<compiler.B
     Passed { vals, back }
 }
 
-priv fn joined(v: Vec<str>) -> str { std.text.join(v, ", ") }
+priv fn joined(v: Vec<str>) -> str { std.text.join([bare(x) for x in v], ", ") }
 
 /// A closure over `caps`, whose body `code` takes the call's own arguments first.
 priv fn closure(m: compiler.BirModule, mut k: Mod, mut fx: Fx, dst: u32, code: u32, caps: Vec<compiler.BirCallArg>) {
@@ -167,7 +161,7 @@ priv fn closure(m: compiler.BirModule, mut k: Mod, mut fx: Fx, dst: u32, code: u
         let conv = m.functions[row].function.params[own_args + i].convention
         match caps[i] {
             .ByValue { reg: r, .. } => {
-                line(mut fx, "let r${dst}_c$i = ${if conv is .Read { reg(fx, r) } else { kept(m, mut k, fx, r, .Unsaid) }};")
+                line(mut fx, "let r${dst}_c$i = ${if conv is .Read { reg(mut fx, r) } else { kept(m, mut k, mut fx, r, .Unsaid) }};")
                 all.push("r${dst}_c$i")
                 if conv is .Inout { after.push("r${dst}_c$i = o${own_args + i};") }
             }
@@ -190,7 +184,7 @@ priv fn closure(m: compiler.BirModule, mut k: Mod, mut fx: Fx, dst: u32, code: u
 /// an atomic is a plain variable, and its address is the object and the property together.
 priv fn atom(m: compiler.BirModule, mut k: Mod, mut fx: Fx, t: compiler.AtomTarget) -> (str, str) {
     match t {
-        .Addr { addr } => { let a = reg(fx, addr); (a.clone(), ".o[$a.k]") }
+        .Addr { addr } => { let a = reg(mut fx, addr); (a.clone(), ".o[$a.k]") }
         .Place { place: p } => {
             let x = place(m, mut k, mut fx, p)
             let .Struct { def: sd } = m.types[place_ty(m, fx.f, p).to_u64()] else {
@@ -223,8 +217,30 @@ priv fn buf_read(m: compiler.BirModule, mut k: Mod, mut fx: Fx, source: compiler
 
 /// Runs the write-backs of a call whose result is `r`.
 priv fn call(mut fx: Fx, dst: u32, x: str, back: Vec<str>) {
-    def(mut fx, dst, x)
+    let i = dst.to_u64()
+    if back.len() == 0 { def(mut fx, dst, x); return }
+    if fx.unit[i] { fx.text[i] = .Some("undefined") }
+    line(mut fx, if fx.unit[i] || fx.uses[i] == 0 { "$x;" } else if fx.once[i] { "const r$dst = $x;" } else { "r$dst = $x;" })
     for b in back { line(mut fx, b) }
+}
+
+/// Stores `v` into `p`. A slot stored once may become a name for `v`, or wait like a register.
+priv fn store(m: compiler.BirModule, mut k: Mod, mut fx: Fx, p: compiler.BirPlace, v: str) {
+    let s = p.root.to_u64()
+    if p.projections.len() > 0 { let x = place(m, mut k, mut fx, p); line(mut fx, "$x = ${bare(v)};"); return }
+    let e = fx.cur.clone()
+    if fx.plan.alias[s] is .Some(_) {
+        if e.act || e.trap || e.set { line(mut fx, "${bare(v)};") }
+        return
+    }
+    let still = !(e.act || e.mem || e.set || e.trap) && e.reads.len() == 0
+    if fx.plan.steady[s] && is_name(v) && still { fx.plan.alias[s] = .Some(v.clone()); return }
+    e.writes = []
+    if fx.plan.once[s] { fx.pend.push(Pend { key: .Slot { id: p.root }, text: v.clone(), again: false, eff: e }); return }
+    let now = fx.cur.clone(); settle(mut fx, now)
+    let name = slot_name(p.root)
+    if fx.plan.decl[s] == .Some((fx.here, fx.step)) { put(mut fx, Stmt { text: "${if fx.plan.steady[s] { "const" } else { "let" }} $name = ${bare(v)};", shape: .Plain }) }
+    else { set(mut fx, p.root, v, e) }
 }
 
 /// Reads `x` into `dst`: an alias where a loan or a move covers it, else a copy of its own.
@@ -245,7 +261,7 @@ priv fn scalar_of(m: compiler.BirModule, ty: u32) -> Option<compiler.BirScalar> 
     match m.types[ty.to_u64()] { .Scalar { scalar } => .Some(scalar), _ => .None }
 }
 
-pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) {
+priv fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) {
     match i.op {
         .Const | .StrConst | .ContractBegin | .ContractEnd | .UnwindEnd | .TraceFail | .DropSlot => ()
         .UnwindBegin { dst } => pure(mut fx, dst, "0")
@@ -253,15 +269,15 @@ pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) 
             let x = k.const_names.get_cloned(def_hash) ?? gap(mut k, "unknown constant")
             pure(mut fx, dst, x)
         }
-        .Copy { dst, src } | .BlackBox { dst, src, .. } => pure(mut fx, dst, kept(m, mut k, fx, src, taking_of(i.ownership)))
-        .RtBindBorrow { dst, src, .. } => pure(mut fx, dst, reg(fx, src))
+        .Copy { dst, src } | .BlackBox { dst, src, .. } => pure(mut fx, dst, kept(m, mut k, mut fx, src, taking_of(i.ownership)))
+        .RtBindBorrow { dst, src, .. } => pure(mut fx, dst, reg(mut fx, src))
         .Unary { dst, ty, op, src } => {
-            let a = reg(fx, src)
+            let a = reg(mut fx, src)
             let x: Option<str> = match m.types[ty.to_u64()] { .Scalar { scalar } => unary(scalar, op, a), .Bool => .Some("(!$a)"), _ => lane_unary(m, ty, op, a) }
             def(mut fx, dst, x ?? gap(mut k, "unary on ${ty_key(m, ty)}"))
         }
         .Binary { dst, operand_ty, op, lhs, rhs } => {
-            let a = reg(fx, lhs); let b = reg(fx, rhs)
+            let a = reg(mut fx, lhs); let b = reg(mut fx, rhs)
             let x: Option<str> = match m.types[operand_ty.to_u64()] {
                 .Scalar { scalar } => binary(scalar, op, a, b)
                 .Bool => .Some(if op is .Eq { "($a === $b)" } else { "($a !== $b)" })
@@ -271,15 +287,15 @@ pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) 
             def(mut fx, dst, x ?? gap(mut k, "binary on ${ty_key(m, operand_ty)}"))
         }
         .Cast { dst, src_ty, dst_ty, kind, src } => {
-            let x: Option<str> = match (scalar_of(m, src_ty), scalar_of(m, dst_ty)) { (.Some(a), .Some(b)) => cast(a, b, kind, reg(fx, src)), _ => .None }
+            let x: Option<str> = match (scalar_of(m, src_ty), scalar_of(m, dst_ty)) { (.Some(a), .Some(b)) => cast(a, b, kind, reg(mut fx, src)), _ => .None }
             def(mut fx, dst, x ?? gap(mut k, "cast ${ty_key(m, src_ty)} to ${ty_key(m, dst_ty)}"))
         }
-        .MathUnary { dst, scalar, op, src } => { let x = math(scalar, op, reg(fx, src)) ?? gap(mut k, "f16 math"); def(mut fx, dst, x) }
+        .MathUnary { dst, scalar, op, src } => { let x = math(scalar, op, reg(mut fx, src)) ?? gap(mut k, "f16 math"); def(mut fx, dst, x) }
         .CarryArith { dst, scalar, op, lhs, rhs, carry } => {
             let name = if op is .Add { "addcarry" } else { "subborrow" }
-            def(mut fx, dst, "$name(${compiler.bit_width(scalar)}, ${reg(fx, lhs)}, ${reg(fx, rhs)}, ${reg(fx, carry)})")
+            def(mut fx, dst, "$name(${compiler.bit_width(scalar)}, ${reg(mut fx, lhs)}, ${reg(mut fx, rhs)}, ${reg(mut fx, carry)})")
         }
-        .TestCheck { ok, .. } => line(mut fx, "if (!${reg(fx, ok)}) trap(8);")
+        .TestCheck { ok, .. } => { let c = negated(reg(mut fx, ok)); let now = fx.cur.clone(); settle(mut fx, now); guard(mut fx, c, now, [Stmt { text: "trap(8);", shape: .Plain }]) }
         .TargetLinux { dst } => pure(mut fx, dst, "true")
         .TargetOs { dst } => pure(mut fx, dst, "0")
         .SiteHere { dst } | .CpuHas { dst, .. } => {
@@ -291,9 +307,9 @@ pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) 
         .AtomicFence => ()
         .AtomicAddr { dst, place: p } => { let x = atom(m, mut k, mut fx, .Place { place: p.clone() }); pure(mut fx, dst, "new Addr(${x.0}, '${x.1[1..]}')") }
         .AtomicLoad { dst, target, .. } => { let (o, at) = atom(m, mut k, mut fx, target); pure(mut fx, dst, "$o$at") }
-        .AtomicStore { target, val, .. } => { let (o, at) = atom(m, mut k, mut fx, target); line(mut fx, "$o$at = ${reg(fx, val)};") }
+        .AtomicStore { target, val, .. } => { let (o, at) = atom(m, mut k, mut fx, target); line(mut fx, "$o$at = ${reg(mut fx, val)};") }
         .AtomicRmw { dst, target, val, op, .. } => {
-            let (o, at) = atom(m, mut k, mut fx, target); let ty = reg_ty(fx, dst); let a = reg(fx, dst); let v = reg(fx, val)
+            let (o, at) = atom(m, mut k, mut fx, target); let ty = reg_ty(fx, dst); let a = reg(mut fx, dst); let v = reg(mut fx, val)
             let next: Option<str> = match (m.types[ty.to_u64()], op) {
                 (_, .Xchg) => .Some(v)
                 (.Bool, .And) => .Some("($a && $v)")
@@ -308,11 +324,11 @@ pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) 
         }
         .AtomicCmpXchg { dst, target, expected, desired, .. } => {
             let (o, at) = atom(m, mut k, mut fx, target)
-            def(mut fx, dst, "{ _0: $o$at, _1: $o$at === ${reg(fx, expected)} }")
-            line(mut fx, "if (${reg(fx, dst)}._1) $o$at = ${reg(fx, desired)};")
+            def(mut fx, dst, "{ _0: $o$at, _1: $o$at === ${reg(mut fx, expected)} }")
+            line(mut fx, "if (${reg(mut fx, dst)}._1) $o$at = ${reg(mut fx, desired)};")
         }
-        .CellLoad { dst, addr } => { let a = reg(fx, addr); def(mut fx, dst, "$a.o[$a.k]") }
-        .CellStore { addr, val } => { let a = reg(fx, addr); line(mut fx, "$a.o[$a.k] = ${kept(m, mut k, fx, val, taking_of(i.ownership))};") }
+        .CellLoad { dst, addr } => { let a = reg(mut fx, addr); def(mut fx, dst, "$a.o[$a.k]") }
+        .CellStore { addr, val } => { let a = reg(mut fx, addr); line(mut fx, "$a.o[$a.k] = ${kept(m, mut k, mut fx, val, taking_of(i.ownership))};") }
         .CurrentTid { dst } => pure(mut fx, dst, "1")
         .PerfCounter { dst, counter } => pure(mut fx, dst, match counter {
             .NowNs => "nowns()"
@@ -323,25 +339,25 @@ pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) 
         .RtTrap { .. } => line(mut fx, "trap(8);")
 
         .MakeStruct { dst, struct_hash, fields } => {
-            let vals = [kept(m, mut k, fx, r, .Unsaid) for r in fields]
+            let vals = [kept(m, mut k, mut fx, r, .Unsaid) for r in fields]
             let x = match struct_def(m, k, struct_hash) { .Some(s) if !(s.repr is .Union) => struct_lit(s, vals), _ => gap(mut k, "union value") }
             pure(mut fx, dst, x)
         }
         .MakeTuple { dst, ty, elems } => {
-            let vals = [kept(m, mut k, fx, r, .Unsaid) for r in elems]
+            let vals = [kept(m, mut k, mut fx, r, .Unsaid) for r in elems]
             pure(mut fx, dst, if m.types[ty.to_u64()] is .Array { "[${joined(vals)}]" } else { tuple_lit(vals) })
         }
         .MakeArrayRepeat { dst, len, elem, .. } => {
-            let x = reg(fx, elem); let ty = reg_ty(fx, elem)
+            let x = reg(mut fx, elem); let ty = reg_ty(fx, elem)
             pure(mut fx, dst, if shareable(m, mut k, ty) { "new Array($len).fill($x)" } else { "Array.from({ length: $len }, () => ${copied(m, mut k, ty, x)})" })
         }
         .MakeEnum { dst, enum_hash, variant_idx, fields } | .ConstructRec { dst, enum_hash, variant_idx, fields } => {
-            let vals = [kept(m, mut k, fx, r, .Unsaid) for r in fields]
+            let vals = [kept(m, mut k, mut fx, r, .Unsaid) for r in fields]
             let x = match enum_def(m, k, enum_hash) { .Some(e) => enum_lit(e, variant_idx, vals), .None => gap(mut k, "unknown enum") }
             pure(mut fx, dst, x)
         }
         .ExtractField { dst, base_ty, base, field_idx } => {
-            let x = reg(fx, base)
+            let x = reg(mut fx, base)
             let v = match m.types[strip_view(m, base_ty).to_u64()] {
                 .Struct { def } => match struct_def(m, k, def) { .Some(s) => "$x.${field_key(s.fields, field_idx)}", .None => gap(mut k, "field of an unknown struct") }
                 .Array => "$x[$field_idx]"
@@ -350,16 +366,16 @@ pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) 
             pure(mut fx, dst, v)
         }
         .ExtractEnumTag { dst, enum_hash, src } => {
-            let x = reg(fx, src)
+            let x = reg(mut fx, src)
             let tag = match enum_def(m, k, enum_hash) { .Some(e) => enum_is_tag(e), .None => false }
             pure(mut fx, dst, if tag { x } else { "$x.$$" })
         }
         .ExtractEnumField { dst, enum_hash, variant_idx, field_idx, src } => {
-            let v = match enum_def(m, k, enum_hash) { .Some(e) => "${reg(fx, src)}.${field_key(e.variants[variant_idx.to_u64()].fields, field_idx)}", .None => gap(mut k, "unknown enum") }
+            let v = match enum_def(m, k, enum_hash) { .Some(e) => "${reg(mut fx, src)}.${field_key(e.variants[variant_idx.to_u64()].fields, field_idx)}", .None => gap(mut k, "unknown enum") }
             pure(mut fx, dst, v)
         }
         .TakeRec { dst, owner, enum_hash, variant_idx, field_idx } => {
-            let v = match enum_def(m, k, enum_hash) { .Some(e) => "${slot_name(fx.f, owner)}.${field_key(e.variants[variant_idx.to_u64()].fields, field_idx)}", .None => gap(mut k, "unknown enum") }
+            let v = match enum_def(m, k, enum_hash) { .Some(e) => "${slot(mut fx, owner)}.${field_key(e.variants[variant_idx.to_u64()].fields, field_idx)}", .None => gap(mut k, "unknown enum") }
             def(mut fx, dst, v)
         }
         .ReadRecTag { dst, place: p, .. } => { let x = place(m, mut k, mut fx, p); pure(mut fx, dst, "$x.$$") }
@@ -369,12 +385,11 @@ pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) 
             let x = place(m, mut k, mut fx, p)
             pure(mut fx, dst, if m.types[reg_ty(fx, dst).to_u64()] is .Mut { "{ get v() { return $x; }, set v(x) { $x = x; } }" } else { x })
         }
-        .TakeSlot { dst, slot } => { let x = slot_name(fx.f, slot); if fx.uses[dst.to_u64()] > 0 { def(mut fx, dst, x) } }
+        .TakeSlot { dst, slot: s } => { let x = slot(mut fx, s); if fx.uses[dst.to_u64()] > 0 { def(mut fx, dst, x) } }
         .StorePlace { place: p, src } => {
             let from = taking_of(i.ownership)
-            let v = if quiet_root(fx, p) && !(from is .Copies) { reg(fx, src) } else { kept(m, mut k, fx, src, from) }
-            let x = place(m, mut k, mut fx, p)
-            line(mut fx, "$x = $v;")
+            let v = if quiet_root(fx, p) && !(from is .Copies) { reg(mut fx, src) } else { kept(m, mut k, mut fx, src, from) }
+            store(m, mut k, mut fx, p, v)
         }
         .SwapPlaces { a, b } => {
             let x = place(m, mut k, mut fx, a); let y = place(m, mut k, mut fx, b)
@@ -382,7 +397,8 @@ pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) 
         }
         .CheckBounds { place: p, index } => {
             let x = place(m, mut k, mut fx, p); let ty = place_ty(m, fx.f, p)
-            check(mut fx, reg(fx, index), length(m, ty, x), .Checked)
+            let at = within(reg(mut fx, index), length(m, ty, x), .Checked)
+            line(mut fx, "$at;")
         }
 
         .Call { dst, callee, args } => {
@@ -391,90 +407,89 @@ pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) 
             call(mut fx, dst, "${k.fn_names.get_cloned(callee) ?? gap(mut k, "unknown callee")}(${joined(p.vals)})", p.back)
         }
         .CallFn { dst, callee, args } => {
+            let f = reg(mut fx, callee)
             let p = pass(m, mut k, mut fx, args, 0, .None)
-            call(mut fx, dst, "${reg(fx, callee)}(${joined(p.vals)})", p.back)
+            call(mut fx, dst, "${if is_name(f) { f } else { "($f)" }}(${joined(p.vals)})", p.back)
         }
         .MakeFn { dst, code, captures } => closure(m, mut k, mut fx, dst, code, [compiler.BirCallArg.ByValue { reg: r, convention: .Move } for r in captures])
         .MakeStackFn { dst, code, captures } => closure(m, mut k, mut fx, dst, code, captures)
 
-        .StrLen { dst, src } => pure(mut fx, dst, "${reg(fx, src)}.length")
-        .StrEq { dst, lhs, rhs } => pure(mut fx, dst, "(${reg(fx, lhs)} === ${reg(fx, rhs)})")
-        .StrConcat { dst, lhs, rhs } => pure(mut fx, dst, "(${reg(fx, lhs)} + ${reg(fx, rhs)})")
+        .StrLen { dst, src } => pure(mut fx, dst, "${reg(mut fx, src)}.length")
+        .StrEq { dst, lhs, rhs } => pure(mut fx, dst, "(${reg(mut fx, lhs)} === ${reg(mut fx, rhs)})")
+        .StrConcat { dst, lhs, rhs } => pure(mut fx, dst, "(${reg(mut fx, lhs)} + ${reg(mut fx, rhs)})")
         .StrByte { dst, src, index, bounds } => {
-            let s = reg(fx, src); let at = reg(fx, index)
-            check(mut fx, at, "$s.length", bounds)
-            pure(mut fx, dst, "$s.charCodeAt($at)")
+            let s = reg(mut fx, src); let at = reg(mut fx, index)
+            pure(mut fx, dst, "$s.charCodeAt(${within(at, "$s.length", bounds)})")
         }
-        .StrSlice { dst, src, start, end, .. } => def(mut fx, dst, "strslice(${reg(fx, src)}, ${reg(fx, start)}, ${reg(fx, end)})")
-        .StrPush { place: p, src } => { let x = place(m, mut k, mut fx, p); line(mut fx, "$x += ${reg(fx, src)};") }
-        .StrFromChar { dst, src } => pure(mut fx, dst, "strchar(${reg(fx, src)})")
-        .StrFromUtf8Unchecked { dst, src } => pure(mut fx, dst, "strbytes(${span(m, fx, src)})")
-        .BufIntoStr { dst, src, len, .. } => def(mut fx, dst, "strbytes(${reg(fx, src)}, 0, ${reg(fx, len)})")
-        .BufStrView { dst, place: p, from, to, .. } => { let x = place(m, mut k, mut fx, p); def(mut fx, dst, "strview($x, ${reg(fx, from)}, ${reg(fx, to)})") }
-        .LoadLe { dst, is_u64, src, index, .. } => def(mut fx, dst, "${if is_u64 { "loadle64" } else { "loadle32" }}(${span(m, fx, src)}, ${reg(fx, index)})")
+        .StrSlice { dst, src, start, end, .. } => def(mut fx, dst, "strslice(${reg(mut fx, src)}, ${reg(mut fx, start)}, ${reg(mut fx, end)})")
+        .StrPush { place: p, src } => { let x = place(m, mut k, mut fx, p); line(mut fx, "$x += ${reg(mut fx, src)};") }
+        .StrFromChar { dst, src } => pure(mut fx, dst, "strchar(${reg(mut fx, src)})")
+        .StrFromUtf8Unchecked { dst, src } => pure(mut fx, dst, "strof(${whole(m, mut fx, src)})")
+        .BufIntoStr { dst, src, len, .. } => def(mut fx, dst, "strbytes(${reg(mut fx, src)}, 0, ${reg(mut fx, len)})")
+        .BufStrView { dst, place: p, from, to, .. } => { let x = place(m, mut k, mut fx, p); def(mut fx, dst, "strview($x, ${reg(mut fx, from)}, ${reg(mut fx, to)})") }
+        .LoadLe { dst, is_u64, src, index, .. } => def(mut fx, dst, "${if is_u64 { "loadle64" } else { "loadle32" }}(${whole(m, mut fx, src)}, ${bare(reg(mut fx, index))})")
         .StoreLe { place: p, width, value, index, .. } => {
             let x = place(m, mut k, mut fx, p); let ty = place_ty(m, fx.f, p)
             let w: u32 = match width { .U16 => 2, .U32 => 4, .U64 => 8 }
-            line(mut fx, "storele(${if m.types[ty.to_u64()] is .Slice { x } else { "whole($x)" }}, $w, ${reg(fx, value)}, ${reg(fx, index)});")
+            line(mut fx, "storele(${if m.types[ty.to_u64()] is .Slice { x } else { "whole($x)" }}, $w, ${reg(mut fx, value)}, ${reg(mut fx, index)});")
         }
 
         .SliceLen { dst, place: p } => { let x = place(m, mut k, mut fx, p); pure(mut fx, dst, length(m, place_ty(m, fx.f, p), x)) }
-        .SliceSub { dst, src, start, end, .. } => def(mut fx, dst, "subslice(${whole(m, fx, src)}, ${reg(fx, start)}, ${reg(fx, end)})")
+        .SliceSub { dst, src, start, end, .. } => def(mut fx, dst, "subslice(${whole(m, mut fx, src)}, ${reg(mut fx, start)}, ${reg(mut fx, end)})")
         .BufSlice { dst, place: p, start, end, .. } => {
             let x = place(m, mut k, mut fx, p); let ty = place_ty(m, fx.f, p)
-            def(mut fx, dst, "subslice(${if m.types[ty.to_u64()] is .Slice { x } else { "whole($x)" }}, ${reg(fx, start)}, ${reg(fx, end)})")
+            def(mut fx, dst, "subslice(${if m.types[ty.to_u64()] is .Slice { x } else { "whole($x)" }}, ${reg(mut fx, start)}, ${reg(mut fx, end)})")
         }
         .ArenaEmptySlice { dst } => pure(mut fx, dst, "whole([])")
         .ArenaSave { dst } => pure(mut fx, dst, "0")
         .ArenaRestore => ()
-        .ArenaAllocSlice { dst, len, init, .. } => def(mut fx, dst, "whole(${filled(m, mut k, fx, len, init)})")
+        .ArenaAllocSlice { dst, len, init, .. } => def(mut fx, dst, "whole(${filled(m, mut k, mut fx, len, init)})")
         .BufNew { dst, .. } => pure(mut fx, dst, "[]")
-        .BufFilled { dst, count, elem, .. } => def(mut fx, dst, filled(m, mut k, fx, count, elem))
+        .BufFilled { dst, count, elem, .. } => def(mut fx, dst, filled(m, mut k, mut fx, count, elem))
         .BufLen { dst, source } => { let (x, ty) = buf_read(m, mut k, mut fx, source); pure(mut fx, dst, length(m, ty, x)) }
         .BufGet { dst, source, index, bounds, .. } => {
-            let (x, ty) = buf_read(m, mut k, mut fx, source); let at = reg(fx, index)
-            check(mut fx, at, length(m, ty, x), bounds)
-            load(m, mut k, mut fx, dst, item(m, ty, x, at), i.ownership)
+            let (x, ty) = buf_read(m, mut k, mut fx, source); let at = reg(mut fx, index)
+            load(m, mut k, mut fx, dst, item(m, ty, x, within(at, length(m, ty, x), bounds)), i.ownership)
         }
         .BufSet { place: p, index, elem, bounds, .. } => {
-            let x = place(m, mut k, mut fx, p); let ty = place_ty(m, fx.f, p); let at = reg(fx, index)
-            check(mut fx, at, length(m, ty, x), bounds)
-            line(mut fx, "${item(m, ty, x, at)} = ${kept(m, mut k, fx, elem, taking_of(i.ownership))};")
+            let x = place(m, mut k, mut fx, p); let ty = place_ty(m, fx.f, p); let at = reg(mut fx, index)
+            let v = kept(m, mut k, mut fx, elem, taking_of(i.ownership))
+            line(mut fx, "${item(m, ty, x, within(at, length(m, ty, x), bounds))} = ${bare(v)};")
         }
-        .BufPush { place: p, elem } => { let x = place(m, mut k, mut fx, p); line(mut fx, "$x.push(${kept(m, mut k, fx, elem, taking_of(i.ownership))});") }
+        .BufPush { place: p, elem } => { let x = place(m, mut k, mut fx, p); line(mut fx, "$x.push(${kept(m, mut k, mut fx, elem, taking_of(i.ownership))});") }
         .BufPop { dst, place: p, bounds } => {
             let x = place(m, mut k, mut fx, p)
-            check(mut fx, "0", "$x.length", bounds)
-            def(mut fx, dst, "$x.pop()")
+            def(mut fx, dst, if bounds is .Checked { "popped($x)" } else { "$x.pop()" })
         }
-        .BufTruncate { place: p, len } => { let x = place(m, mut k, mut fx, p); let n = reg(fx, len); line(mut fx, "if ($n < $x.length) $x.length = $n;") }
+        .BufTruncate { place: p, len } => { let x = place(m, mut k, mut fx, p); let n = reg(mut fx, len); line(mut fx, "shrink($x, ${bare(n)});") }
         .BufDropFrom => ()
         .BufGrowU8 { place: p, new_cap, .. } => {
             let x = place(m, mut k, mut fx, p)
             // A byte buffer's length is its capacity here; any other element only gains spare room.
-            if m.types[place_ty(m, fx.f, p).to_u64()] is .Buf(elem) && m.types[elem.to_u64()] is .Scalar(.U8) { line(mut fx, "growbytes($x, ${reg(fx, new_cap)});") }
+            if m.types[place_ty(m, fx.f, p).to_u64()] is .Buf(elem) && m.types[elem.to_u64()] is .Scalar(.U8) { line(mut fx, "growbytes($x, ${reg(mut fx, new_cap)});") }
         }
         .BufCopyBytes { place: p, at, src, from, count, .. } => {
             let x = place(m, mut k, mut fx, p); let ty = place_ty(m, fx.f, p)
             let to = if m.types[ty.to_u64()] is .Slice { x } else { "whole($x)" }
-            let s = match src { .Some(r) => whole(m, fx, r), .None => to.clone() }
+            let s = match src { .Some(r) => whole(m, mut fx, r), .None => to.clone() }
             let grows = if m.types[ty.to_u64()] is .Buf(_) { "true" } else { "false" }
-            line(mut fx, "copyitems($to, ${reg(fx, at)}, $s, ${reg(fx, from)}, ${reg(fx, count)}, $grows);")
+            line(mut fx, "copyitems($to, ${reg(mut fx, at)}, $s, ${reg(mut fx, from)}, ${reg(mut fx, count)}, $grows);")
         }
         .VolatileZero { place: p } => { let x = place(m, mut k, mut fx, p); line(mut fx, "zero($x);") }
-        .LaneSplat { dst, ty, src } => pure(mut fx, dst, "new Array(${lane_width(m, ty)}).fill(${reg(fx, src)})")
-        .LaneBinary { dst, ty, op, lhs, rhs } => { let x = lane_binary(m, ty, op, reg(fx, lhs), reg(fx, rhs), m.types[reg_ty(fx, rhs).to_u64()] is .Scalar) ?? gap(mut k, "lanes of ${ty_key(m, ty)}"); def(mut fx, dst, x) }
-        .LaneGet { dst, ty, src, index, bounds } => { check(mut fx, reg(fx, index), "${lane_width(m, ty)}", bounds); pure(mut fx, dst, "${reg(fx, src)}[${reg(fx, index)}]") }
+        .LaneSplat { dst, ty, src } => pure(mut fx, dst, "new Array(${lane_width(m, ty)}).fill(${reg(mut fx, src)})")
+        .LaneBinary { dst, ty, op, lhs, rhs } => { let x = lane_binary(m, ty, op, reg(mut fx, lhs), reg(mut fx, rhs), m.types[reg_ty(fx, rhs).to_u64()] is .Scalar) ?? gap(mut k, "lanes of ${ty_key(m, ty)}"); def(mut fx, dst, x) }
+        .LaneGet { dst, ty, src, index, bounds } => { let v = reg(mut fx, src); let at = reg(mut fx, index); pure(mut fx, dst, "$v[${within(at, "${lane_width(m, ty)}", bounds)}]") }
         .LaneOp { dst: .Some(dst), ty, kind, args, .. } => {
-            let at = if kind is .Load | .LoadSlice { span(m, fx, args[0]) } else { "" }
-            let x = lane_op(m, ty, kind, [reg(fx, r) for r in args], at) ?? gap(mut k, "lane operation on ${ty_key(m, ty)}")
+            let xs: Vec<str> = []
+            for a in 0..args.len() { xs.push(if a == 0 && kind is .Load | .LoadSlice { whole(m, mut fx, args[0]) } else { bare(reg(mut fx, args[a])) }) }
+            let x = lane_op(m, ty, kind, xs) ?? gap(mut k, "lane operation on ${ty_key(m, ty)}")
             def(mut fx, dst, x)
         }
         .LaneOp { ty, kind, args, place: .Some(p), .. } => {
             let x = place(m, mut k, mut fx, p); let pt = place_ty(m, fx.f, p)
             let to = if m.types[pt.to_u64()] is .Slice { x } else { "whole($x)" }
             let bytes = if kind is .StoreSlice { 0 } else { lane_bytes(m, ty) }
-            line(mut fx, "lanestore($to, ${if bytes > 1 { lane_words(m, ty, reg(fx, args[0])) } else { reg(fx, args[0]) }}, ${reg(fx, args[1])}, $bytes);")
+            line(mut fx, "lanestore($to, ${if bytes > 1 { lane_words(m, ty, reg(mut fx, args[0])) } else { reg(mut fx, args[0]) }}, ${reg(mut fx, args[1])}, $bytes);")
         }
         .CCall { dst, sig, .. } => def(mut fx, dst, gap(mut k, "C call ${sig.symbol}"))
         _ => {
@@ -487,18 +502,32 @@ pub fn inst(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) 
     }
 }
 
-priv fn filled(m: compiler.BirModule, mut k: Mod, fx: Fx, count: u32, elem: u32) -> str {
-    let x = reg(fx, elem); let ty = reg_ty(fx, elem)
-    if shareable(m, mut k, ty) { "filled(${reg(fx, count)}, $x)" } else { "Array.from({ length: ${reg(fx, count)} }, () => ${copied(m, mut k, ty, x)})" }
+priv fn filled(m: compiler.BirModule, mut k: Mod, mut fx: Fx, count: u32, elem: u32) -> str {
+    let x = reg(mut fx, elem); let ty = reg_ty(fx, elem)
+    if shareable(m, mut k, ty) { "filled(${reg(mut fx, count)}, $x)" } else { "Array.from({ length: ${reg(mut fx, count)} }, () => ${copied(m, mut k, ty, x)})" }
 }
 
 /// Register `r`, a slice or something one covers whole, as a `Slice`.
-priv fn whole(m: compiler.BirModule, fx: Fx, r: u32) -> str {
-    let x = reg(fx, r)
+priv fn whole(m: compiler.BirModule, mut fx: Fx, r: u32) -> str {
+    let x = reg(mut fx, r)
     match m.types[strip_view(m, reg_ty(fx, r)).to_u64()] { .Slice => x, .Str => "strspan($x)", _ => "whole($x)" }
 }
-/// The backing array, start and length of `r`, as three arguments.
-priv fn span(m: compiler.BirModule, fx: Fx, r: u32) -> str {
-    let x = reg(fx, r)
-    match m.types[strip_view(m, reg_ty(fx, r)).to_u64()] { .Slice => "$x.a, $x.o, $x.n", .Str => "strcodes($x), 0, $x.length", _ => "$x, 0, $x.length" }
+/// Writes instruction `i`, or keeps its value waiting.
+pub fn step(m: compiler.BirModule, mut k: Mod, mut fx: Fx, i: compiler.BirInst) {
+    let p = plan_of(m, mut k, fx, i)
+    prepare(mut fx, p, keys_of(i.op))
+    fx.cur = p.eff
+    inst(m, mut k, mut fx, i)
+    fx.cur = Eff.none()
+    let rs: Vec<u32> = []
+    compiler.op_push_reads(i.op, mut rs)
+    for r in rs { fx.left[r.to_u64()] -= 1 }
+    for r in rs {
+        if fx.left[r.to_u64()] == 0 && waiting(fx, .Reg { id: r }) is .Some(_) { let _ = take(mut fx, .Reg { id: r }) ; drop_wait(mut fx, r); fx.cur = Eff.none() }
+    }
+}
+priv fn drop_wait(mut fx: Fx, r: u32) {
+    let rest: Vec<Pend> = []
+    for p in fx.pend { if p.key != (Key.Reg { id: r }) { rest.push(p.clone()) } }
+    fx.pend = rest
 }

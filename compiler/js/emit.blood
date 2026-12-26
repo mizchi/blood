@@ -106,6 +106,8 @@ priv fn context(m: compiler.BirModule, mut k: Mod, f: compiler.BirFunction, outs
     let local = Vec.filled(n, true)
     let fresh = Vec.filled(n, false)
     let baked = Vec.filled(n, false)
+    let once = Vec.filled(n, true)
+    let tags: Vec<u64> = Vec.filled(n, 0)
     let text: Vec<Option<str>> = Vec.filled(n, .None)
     let inner = Vec.filled(f.slots.len(), false)
     for bi in 0..f.blocks.len() {
@@ -113,9 +115,10 @@ priv fn context(m: compiler.BirModule, mut k: Mod, f: compiler.BirFunction, outs
             let (a, b) = compiler.op_defs(i.op)
             for d in [a, b] {
                 let r = (d ?? continue).to_u64()
-                if home[r] is .Some(_) { local[r] = false }
+                if home[r] is .Some(_) { local[r] = false; once[r] = false }
                 home[r] = .Some(bi)
             }
+            if i.op is .ExtractEnumTag { dst, enum_hash, .. } | .ReadRecTag { dst, enum_hash, .. } && enum_def(m, k, enum_hash) is .Some(e) { tags[dst.to_u64()] = e.variants.len() }
             if i.op is .LoadConstDef { dst, .. } { baked[dst.to_u64()] = true }
             if i.op is .BufGet { dst, source: .Const { .. }, .. } { baked[dst.to_u64()] = true }
             match i.op {
@@ -146,91 +149,86 @@ priv fn context(m: compiler.BirModule, mut k: Mod, f: compiler.BirFunction, outs
             if home[r.to_u64()] != .Some(bi) { local[r.to_u64()] = false }
         }
     }
-    let _ = k
-    let _ = m
-    Fx { f: f.clone(), flow: flow_of(f), uses, text, local, fresh, baked, inner, outs: outs.clone(), out: "", depth: 1 }
+    let flow = flow_of(f)
+    let plan = plan_slots(m, k, f, flow)
+    let unit = [m.types[ty.to_u64()] is .Unit for ty in f.reg_types]
+    for i in 0..n { if unit[i] { text[i] = .Some("undefined") } }
+    Fx {
+        f: f.clone(), flow, plan, left: uses.clone(), uses, text, local, once, unit, fresh, baked, tags, inner, outs: outs.clone()
+        out: [], pend: [], cur: Eff.none(), here: 0, step: 0, frames: [], named: Set.new()
+    }
 }
 
 priv fn hex2(b: u8) -> str { let d = "0123456789abcdef"; "${d[(b >> 4).to_u64()..(b >> 4).to_u64() + 1]}${d[(b & 15).to_u64()..(b & 15).to_u64() + 1]}" }
 
 /// `s` as a JavaScript string literal whose characters are its UTF-8 bytes.
-pub fn str_lit(s: str) -> str {
+pub fn str_lit(s: str) -> str { byte_lit([s.byte(i) for i in 0..s.len()]) }
+priv fn byte_lit(s: Vec<u8>) -> str {
     let out = "\""
     for i in 0..s.len() {
-        let c = s.byte(i)
+        let c = s[i]
         if c == '"' { out.push("\\\"") }
         else if c == '\\' { out.push("\\\\") }
         else if c == '\n' { out.push("\\n") }
         else if c < 32 || c >= 127 { out.push("\\x${hex2(c)}") }
-        else { out.push(s[i..i + 1]) }
+        else { out.push_char(std.text.Char(c.to_u32())) }
     }
     out.push("\"")
     out
 }
 
-priv fn go(m: compiler.BirModule, mut k: Mod, mut fx: Fx, from: u64, id: u32) {
-    let to: u64 = for i in 0..fx.f.blocks.len() { if fx.f.blocks[i].id == id { break i } } else { 0 }
-    let here = fx.flow.at[from] ?? 0; let there = fx.flow.at[to] ?? 0
-    if there <= here { line(mut fx, "continue L$to;") }
-    else if fx.flow.is_join[to] { line(mut fx, "break B$to;") }
-    else { tree(m, mut k, mut fx, to) }
+/// Whether `i` writes nothing here.
+priv fn idle(m: compiler.BirModule, f: compiler.BirFunction, i: compiler.BirInst) -> bool {
+    match i.op {
+        .DropSlot | .ContractBegin | .ContractEnd | .UnwindEnd | .TraceFail | .AtomicFence | .ArenaRestore | .BufDropFrom => true
+        .Const { dst, .. } | .Copy { dst, .. } => m.types[f.reg_types[dst.to_u64()].to_u64()] is .Unit
+        .LoadPlace { dst, place: p } => p.projections.len() == 0 && m.types[f.reg_types[dst.to_u64()].to_u64()] is .Unit
+        .StorePlace { place: p, .. } => p.projections.len() == 0 && m.types[f.slots[p.root.to_u64()].ty.to_u64()] is .Unit
+        _ => false
+    }
 }
 
-priv fn tree(m: compiler.BirModule, mut k: Mod, mut fx: Fx, b: u64) {
-    let loops = fx.flow.is_loop[b]
-    if loops { open(mut fx, "L$b: for (;;) {") }
-    let joins = fx.flow.joins[b].clone()
-    for j in joins { open(mut fx, "B$j: {") }
-    let block = fx.f.blocks[b].clone()
-    for i in block.insts { inst(m, mut k, mut fx, i) }
-    match block.term {
-        .Jump { target } => go(m, mut k, mut fx, b, target)
-        .Branch { cond, then_bb, else_bb, .. } => {
-            open(mut fx, "if (${reg(fx, cond)}) {")
-            go(m, mut k, mut fx, b, then_bb)
-            fx.depth -= 1; open(mut fx, "} else {")
-            go(m, mut k, mut fx, b, else_bb)
-            close(mut fx, "}")
-        }
-        .Switch { discr, discr_ty, cases, default_bb } => {
-            open(mut fx, "switch (${reg(fx, discr)}) {")
-            for c in cases {
-                open(mut fx, "case ${scalar_lit(discr_ty, c.case)}: {")
-                go(m, mut k, mut fx, b, c.block)
-                close(mut fx, "}")
+priv fn sent(to: Map<u32, u32>, from: u32) -> u32 {
+    let at = from
+    for _ in 0..64 { at = to.get_cloned(at) ?? return at }
+    at
+}
+
+/// `f` with every jump to a block that does nothing but jump sent on to where that one goes.
+priv fn threaded(m: compiler.BirModule, f: compiler.BirFunction) -> compiler.BirFunction {
+    let to: Map<u32, u32> = Map.new()
+    for b in f.blocks {
+        if b.term is .Jump { target } && target != b.id && b.insts.all(|i| idle(m, f, i)) { to.insert(b.id, target) }
+    }
+    if to.len() == 0 { return f.clone() }
+    let g = f.clone()
+    for i in 0..g.blocks.len() {
+        g.blocks[i].term = match g.blocks[i].term.clone() {
+            .Jump { target } => .Jump { target: sent(to, target) }
+            .Branch { cond, then_bb, else_bb, weights } => .Branch { cond, then_bb: sent(to, then_bb), else_bb: sent(to, else_bb), weights }
+            .Switch { discr, discr_ty, cases, default_bb } => {
+                let cs = cases.clone()
+                for j in 0..cs.len() { cs[j].block = sent(to, cs[j].block) }
+                .Switch { discr, discr_ty, cases: cs, default_bb: sent(to, default_bb) }
             }
-            open(mut fx, "default: {")
-            go(m, mut k, mut fx, b, default_bb)
-            close(mut fx, "}")
-            close(mut fx, "}")
+            other => other
         }
-        .Return { value, .. } => {
-            let v = kept(m, mut k, fx, value, .Unsaid)
-            for i in 0..fx.outs.len() { if fx.outs[i] { line(mut fx, "o$i = ${slot_name(fx.f, fx.f.params[i].slot)};") } }
-            line(mut fx, if v == "undefined" { "return;" } else { "return $v;" })
-        }
-        .Trap { kind, .. } => line(mut fx, "trap(${compiler.trap_code(kind)});")
-        .Interrupt => line(mut fx, "trap(8);")
     }
-    // The first join opened is the last to run, so they close in the reverse order.
-    for i in 0..joins.len() {
-        let j = joins[joins.len() - 1 - i]
-        close(mut fx, "}")
-        tree(m, mut k, mut fx, j)
-    }
-    if loops { close(mut fx, "}") }
+    g
 }
 
-priv fn function_text(m: compiler.BirModule, mut k: Mod, f: compiler.BirFunction, name: str, outs: Vec<bool>) -> str {
+priv fn function_text(m: compiler.BirModule, mut k: Mod, whole: compiler.BirFunction, name: str, outs: Vec<bool>) -> str {
+    let f = threaded(m, whole)
     let fx = context(m, mut k, f, outs)
     if !fx.flow.nests { return "function $name() { ${gap(mut k, "irreducible control flow in $name")}; }\n" }
-    if f.blocks.len() > 0 { tree(m, mut k, mut fx, 0) }
-    let ps = [slot_name(f, p.slot) for p in f.params]
-    let vars: Vec<str> = []
-    for s in f.slots { let n = slot_name(f, s.id); if !ps.contains(n) { vars.push(n) } }
-    for i in 0..f.reg_types.len() { if fx.uses[i] > 0 && !fx.local[i] && fx.text[i] is .None { vars.push("r$i") } }
-    let decl = if vars.len() == 0 { "" } else { "  let ${joined(vars)};\n" }
-    "function $name(${joined(ps)}) {\n$decl${fx.out}}\n"
+    if f.blocks.len() > 0 { let _ = tree(m, mut k, mut fx, 0, .None) }
+    let ps = [slot_name(p.slot) for p in f.params]
+    let vars = [slot_name(s) for s in fx.plan.top]
+    for i in 0..f.reg_types.len() { if fx.uses[i] > 0 && !fx.once[i] && fx.text[i] is .None { vars.push("r$i") } }
+    let body = [s.text.clone() for s in fx.out]
+    if body.len() > 0 && body[body.len() - 1] == "return;" { body.truncate(body.len() - 1) }
+    let decl = if vars.len() == 0 { "" } else { "let ${joined(vars)};\n" }
+    indented("function $name(${joined(ps)}) {\n$decl${std.text.join(body, "\n")}\n}")
 }
 
 /// Baked constant `id` as a literal, or `None` where only its size was kept.
@@ -267,7 +265,15 @@ priv fn baked(m: compiler.BirModule, mut k: Mod, id: u32, ty: u32) -> Option<str
             let elem = match node(m, ty) { .Array { elem, .. } => elem, .Buf { elem } => elem, .Slice { elem } => elem, _ => return .None }
             let vals: Vec<str> = []
             for x in items { vals.push(baked(m, mut k, x, elem) ?? return .None) }
-            .Some(if node(m, ty) is .Slice { "whole([${joined(vals)}])" } else { "[${joined(vals)}]" })
+            // A table of bytes is shorter as text.
+            let table = "[${std.text.join(vals, ",")}]"
+            if vals.len() >= 24 && m.types[elem.to_u64()] is .Scalar(.U8) {
+                let raw: Vec<u8> = []
+                for x in items { if m.baked[x.to_u64()] is .Scalar { bits, .. } { raw.push(bits.to_u8()) } }
+                let text = "bytes(${byte_lit(raw)})"
+                if raw.len() == vals.len() && text.len() < table.len() { table = text }
+            }
+            .Some(if node(m, ty) is .Slice { "whole($table)" } else { table })
         }
         _ => .None
     }
@@ -283,6 +289,7 @@ priv fn emit_from(m: compiler.BirModule, roots: Vec<u32>, tests: Vec<(u32, str)>
     let k = Mod { t: tables_of(m), changed: Set.new(), shareable: Map.new(), fn_names: Map.new(), const_names: Map.new(), outs: Map.new(), taken: Set.new(), copiers: Map.new(), copy_work: [], gaps: Map.new() }
     let (fns, consts) = reach(m, k.t, roots, { n => js_body(n) is .Some(_) })
     let used: Set<str> = Set.new()
+    for l in RUNTIME.lines() { if starts_decl(l) { for n in declared(l) { used.insert(n.clone()) } } }
     for d in fns {
         let name = name_of(k.t, d)
         if js_body(name) is .Some(js) { k.fn_names.insert(d, js); continue }
@@ -293,7 +300,7 @@ priv fn emit_from(m: compiler.BirModule, roots: Vec<u32>, tests: Vec<(u32, str)>
     for d in fns { if js_body(name_of(k.t, d)) is .None { scan(m, mut k, m.functions[k.t.fns.get_cloned(d) ?? continue].function) } }
     for d in consts { scan(m, mut k, m.consts[k.t.consts.get_cloned(d) ?? continue].init_fn) }
     plan_outs(m, mut k, fns)
-    let body = ""
+    let decls: Vec<Decl> = []; let tables: Vec<str> = []
     // Constants first name themselves: a scalar is written where it is read, the rest once.
     for d in consts {
         let c = m.consts[k.t.consts.get_cloned(d) ?? continue]
@@ -304,7 +311,7 @@ priv fn emit_from(m: compiler.BirModule, roots: Vec<u32>, tests: Vec<(u32, str)>
             .Some(x) => {
                 let n = "K_${ident(short_name(name_of(k.t, d)))}_$d"
                 k.const_names.insert(d, n.clone())
-                body.push("const $n = $x;\n")
+                tables.push("const $n = $x;\n")
             }
             .None => { k.const_names.insert(d, "once(K_$d)") }
         }
@@ -312,20 +319,21 @@ priv fn emit_from(m: compiler.BirModule, roots: Vec<u32>, tests: Vec<(u32, str)>
     for d in consts {
         if k.const_names.get_cloned(d) == .Some("once(K_$d)") {
             let c = m.consts[k.t.consts.get_cloned(d) ?? continue]
-            body.push(function_text(m, mut k, c.init_fn, "K_$d", []))
+            decls.push(Decl { name: "K_$d", text: function_text(m, mut k, c.init_fn, "K_$d", []) })
         }
     }
     let count: u64 = 0
     for d in fns {
         if js_body(name_of(k.t, d)) is .Some(_) { continue }
         let f = m.functions[k.t.fns.get_cloned(d) ?? continue].function
-        body.push(function_text(m, mut k, f, k.fn_names.get_cloned(d) ?? continue, k.outs.get_cloned(d) ?? []))
+        let name = k.fn_names.get_cloned(d) ?? continue
+        decls.push(Decl { name: name.clone(), text: function_text(m, mut k, f, name, k.outs.get_cloned(d) ?? []) })
         count += 1
     }
     let done: u64 = 0
     while done < k.copy_work.len() {
         let ty = k.copy_work[done]
-        body.push("function copy_$ty(v) { return ${copier(m, mut k, ty)}; }\n")
+        decls.push(Decl { name: "copy_$ty", text: "function copy_$ty(v) { return ${copier(m, mut k, ty)}; }\n" })
         done += 1
     }
     let last = ""
@@ -341,7 +349,10 @@ priv fn emit_from(m: compiler.BirModule, roots: Vec<u32>, tests: Vec<(u32, str)>
         let f = m.functions[k.t.fns.get_cloned(m.entry) ?? 0].function
         last.push("start(${k.fn_names.get_cloned(m.entry) ?? "main"}, ${f.fails is .Some(_)});\n")
     }
-    Program { text: "$RUNTIME\n$body\n$last", gaps: k.gaps, functions: count }
+    let body = std.text.join(tables, "")
+    for d in joined_copies(move decls, mut last) { body.push(d.text) }
+    body.push(last)
+    Program { text: "${reached_runtime(RUNTIME, body)}$body", gaps: k.gaps, functions: count }
 }
 
 priv fn short_name(name: str) -> str {

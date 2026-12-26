@@ -31,6 +31,7 @@ class Gap extends Error {}
 class Addr { constructor(o, k) { this.o = o; this.k = k; } [Symbol.toPrimitive]() { gap('arithmetic on an address'); } }
 function trap(kind) { throw new Trap(kind); }
 function gap(what) { throw new Gap('no JavaScript for ' + what); }
+function ck(i, n) { if (!(i < n)) trap(3); return i; }
 function once(f) { return f.value ?? (f.value = f()); }
 
 // 32 bits and fewer: a number in range.
@@ -158,6 +159,7 @@ function strbytes(a, o, n) {
   for (let i = 0; i < n; i += 4096) s += String.fromCharCode.apply(null, a.slice(o + i, o + Math.min(n, i + 4096)));
   return s;
 }
+function strof(s) { return strbytes(s.a, s.o, s.n); }
 function strview(x, from, to) { if (!(from <= to && to <= x.length)) trap(3); return strbytes(x, from, to - from); }
 let lastText = '', lastCodes = [];
 function strcodes(s) {
@@ -173,7 +175,10 @@ class Slice { constructor(a, o, n) { this.a = a; this.o = o; this.n = n; } }
 function whole(a) { return new Slice(a, 0, a.length); }
 function strspan(s) { return whole(strcodes(s)); }
 function subslice(s, from, to) { if (!(from <= to && to <= s.n)) trap(3); return new Slice(s.a, s.o + from, to - from); }
+function bytes(s) { const a = new Array(s.length); for (let i = 0; i < a.length; i++) a[i] = s.charCodeAt(i); return a; }
 function filled(n, x) { const a = []; for (let i = 0; i < n; i++) a.push(x); return a; }
+function popped(b) { if (b.length === 0) trap(3); return b.pop(); }
+function shrink(b, n) { if (n < b.length) b.length = n; }
 function growbytes(b, n) { while (b.length < n) b.push(0); }
 // Only a growable buffer may be written past its length, and then only from inside it.
 function copyitems(to, at, from, start, n, grows) {
@@ -183,8 +188,9 @@ function copyitems(to, at, from, start, n, grows) {
   else for (let i = 0; i < n; i++) a[o + i] = b[p + i];
 }
 function zero(x) { if (x instanceof Slice) x.a.fill(0, x.o, x.o + x.n); else x.fill(0); }
-function loadle32(a, o, n, i) { if (!(i + 4 <= n)) trap(3); o += i; return (a[o] | a[o + 1] << 8 | a[o + 2] << 16 | a[o + 3] << 24) >>> 0; }
-function loadle64(a, o, n, i) { if (!(i + 8 <= n)) trap(3); return join64(loadle32(a, o, n, i + 4), loadle32(a, o, n, i)); }
+function le32(a, o) { return (a[o] | a[o + 1] << 8 | a[o + 2] << 16 | a[o + 3] << 24) >>> 0; }
+function loadle32(s, i) { if (!(i + 4 <= s.n)) trap(3); return le32(s.a, s.o + i); }
+function loadle64(s, i) { if (!(i + 8 <= s.n)) trap(3); return join64(le32(s.a, s.o + i + 4), le32(s.a, s.o + i)); }
 function storele(s, w, x, i) {
   if (!(i + w <= s.n)) trap(3);
   const o = s.o + i, lo = low32(x);
@@ -197,12 +203,14 @@ function lanes1(a, y, f) { return a.map((x) => f(x, y)); }
 function lanes(a, b, f) {
   if (b.length !== a.length) gap('lanes of two widths');
   const r = new Array(a.length); for (let i = 0; i < r.length; i++) r[i] = f(a[i], b[i]); return r; }
-function laneload(a, o, n, at, w) { if (!(at + w <= n)) trap(3); return a.slice(o + at, o + at + w); }
-function loadbytes(a, o, w) { return w === 1 ? a[o] : w === 2 ? a[o] | a[o + 1] << 8 : w === 4 ? loadle32(a, o, 4, 0) : loadle64(a, o, 8, 0); }
-function laneloadle(a, o, n, at, w, size, f) {
-  if (!(at + w * size <= n)) trap(3);
+function laneload(s, at, w) { if (!(at + w <= s.n)) trap(3); return s.a.slice(s.o + at, s.o + at + w); }
+const eq = (x, y) => x === y, ne = (x, y) => x !== y, lt = (x, y) => x < y, le = (x, y) => x <= y, gt = (x, y) => x > y, ge = (x, y) => x >= y;
+const both = (x, y) => x && y, either = (x, y) => x || y;
+function loadbytes(a, o, w) { return w === 1 ? a[o] : w === 2 ? a[o] | a[o + 1] << 8 : w === 4 ? le32(a, o) : join64(le32(a, o + 4), le32(a, o)); }
+function laneloadle(s, at, w, size, f) {
+  if (!(at + w * size <= s.n)) trap(3);
   const r = new Array(w);
-  for (let i = 0; i < w; i++) r[i] = f(loadbytes(a, o + at + i * size, size));
+  for (let i = 0; i < w; i++) r[i] = f(loadbytes(s.a, s.o + at + i * size, size));
   return r;
 }
 function lanestore(to, v, at, size) {

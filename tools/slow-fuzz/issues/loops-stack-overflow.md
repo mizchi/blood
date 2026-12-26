@@ -5,6 +5,7 @@
 **Version**
 - `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` (release)
 - also a compiler built from `4d71b37700aabdc30673095a60d5ac6c04e6a92e`
+- and from `d1e1043b8e17b0bd73c61774de9de064403b990e`
 
 **Platform**
 Linux x86_64, 4 vCPU, 16 GB
@@ -45,6 +46,8 @@ The loops are side by side, not nested. With the default 8 MiB stack, the crash 
 | v0.0.22 | 518 | 525 |
 | `6474290` | 625 | 631 |
 | `4d71b37` | 731 | 737 |
+| `fa723df8` | 696 | 700 |
+| `d1e1043b` | 673 | 677 |
 
 With `ulimit -s 65536`, `4d71b37` accepts the 737-loop program.
 

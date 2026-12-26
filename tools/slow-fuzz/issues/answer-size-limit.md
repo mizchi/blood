@@ -1,6 +1,8 @@
 # [compiler] a large function is refused with `inconsistent access input` and no source location
 
-> Draft of an issue for `anomalyco/blood`. Not sent, and not fixed on this fork.
+> Draft of an issue for `anomalyco/blood`. Not sent, and no longer needed: `46cd1735` (#4616) raised the limit,
+> and `fa723df8` checks 1,500 closures and builds 1,856 `try` blocks (with a larger stack, see
+> [loops-stack-overflow.md](loops-stack-overflow.md)). Kept as a record of the released v0.0.22.
 
 **Version**
 - `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` (release)

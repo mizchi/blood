@@ -1,41 +1,47 @@
 # blood 本体(コンパイラ)の修正:引き継ぎ
 
-2026-12-25 時点。対象は `mizchi/blood`(`anomalyco/blood` の fork)のコンパイラ修正2件です。
+2026-12-26 時点。対象は `mizchi/blood`(`anomalyco/blood` の fork)のコンパイラ修正2件です。
 
 ## 現在の状態
 
-- ブランチは `claude/practical-cray-mg79ze`、ベースは `dev` の `625e8c7`。`compiler/` の最後の変更は `caeed47`。
-- 2件とも実装、テスト、プッシュまで済んでいます。[PR #1](https://github.com/mizchi/blood/pull/1) は未マージです。
-- 作業途中の変更はありません。ただし、このブランチはそのままではビルドできず、PR に入れていないパッチが要ります(「手元で動かす」を参照)。
+- ブランチは `claude/practical-cray-mg79ze`。本家 `anomalyco/blood` の `dev`(`d1e1043b`、2026-12-25)に rebase 済みです。fork の `dev` も同じコミットです。
+- 2件とも実装、テスト、プッシュまで済んでいます。作業途中の変更はありません。[PR #1](https://github.com/mizchi/blood/pull/1) は未マージです。
+- このブランチだけの変更は `git log d1e1043b..` で見られます。
 - PR #1 には `apps/blood-mutate` と `tools/slow-fuzz` も入っています。どちらも `compiler/` には触れていません。
 
-| コミット | 内容 | `blood check` の効果 |
+| コミット | 内容 | `blood check` の効果(本家 `d1e1043b` との比較) |
 |---|---|---|
-| `d005641` | クロージャごとに関数全体をコピーするのをやめた | 1関数にクロージャ800個:9.8 秒 → 1.1 秒 |
-| `caeed47` | 2回目以降のチェックでもコンパイル済み std を使う | 関数を1つ追加:741 ms → 79 ms |
+| `880de845` | クロージャごとに関数全体をコピーするのをやめた | 1関数にクロージャ800個:7.2 秒 → 1.1 秒 |
+| `3a3817e5` | 2回目以降のチェックでもコンパイル済み std を使う | 型を1つ追加:550 ms → 73 ms |
 
 ユーザーが決めたこと:
 
 - 本家 `anomalyco/blood` にはまだ何も送らない。送るかどうかは後で決める。
 - Issue の下書きは [`tools/slow-fuzz/issues/`](issues/) にファイルとして置く。fork の Issues 機能はオフのままにする。
-- 大きな関数が拒否される 16 MiB 制限は、メモだけ残して直さない。
 
-## 修正1:クロージャの多い関数(`d005641`)
+## 修正1:クロージャの多い関数(`880de845`)
 
 - **原因:** `build_callee_oracle_in_caps`(`compiler/own/sig/oracle.blood`)が、クロージャ表を `let` で受けていました。これで外側の関数の `Cfg` 全体が、クロージャ1つにつき1回コピーされます。
 - **修正:** `let` を使わず、分岐ごとに `build_callee_oracle_with_tbl` へ直接渡します。この関数に引数 `cap_formal` を足したので、`compiler/own/crossing.blood` の呼び出しも変わっています。
-- **テスト:** `compiler/own/crossing_tests.blood` の "build_callee_oracle_in does not copy the function around a closure"。ヒープ確保の回数を数え、修正前のコードでは `625 != 55` で失敗します。
-- **残り:** クロージャが約1,165個を超えると、今も `inconsistent access input` で拒否されます。原因は別です(`tools/slow-fuzz/issues/answer-size-limit.md`)。
+- **テスト:** `compiler/own/crossing_tests.blood` の "build_callee_oracle_in does not copy the function around a closure"。ヒープ確保の回数を数えます。
 
-## 修正2:関数追加や定数変更のあとの再チェック(`caeed47`)
+クロージャが約1,165個を超えると拒否される問題は、本家の `46cd1735` で直りました。
+
+## 修正2:宣言を追加したあとの再チェック(`3a3817e5`)
 
 **原因:** 再チェックは次の順に試されます。
 
-1. `checkout_edit`:関数本体だけの編集を扱う。
+1. `checkout_edit`:その場で差し替えられる編集だけを扱う。
 2. `QueryStd.overlay`:自分のファイルだけを、コンパイル済み std の名前に対して処理する。
 3. 完全な取り込み:std も含めて全部読み直す。
 
-2 は、ストアが空(generation 0)のときしか働きませんでした。そのため、関数の追加や定数の変更は毎回 3 まで落ちていました。
+2 は、ストアが空(generation 0)のときしか働きません。そのため、1 で扱えない編集は毎回 3 まで落ちていました。
+
+本家の `d1e1043b` で 1 が扱うのは、関数本体、定数、構造体のフィールド、単純な関数の追加と削除までです。次の編集は 3 に落ちます。
+
+- 型、メソッド、impl、定数の追加
+- 名前の変更、ファイルの削除
+- 関数の追加で、同じ名前空間を、編集していない別のファイルも使っているとき
 
 **修正:** 2 を、中身のあるストアでも使えるようにしました。ストア内の std の行が、コンパイル済み std と完全に同じだと確かめられた場合だけです。確かめられなければ `.None` を返し、従来どおり 3 に進みます。
 
@@ -51,19 +57,19 @@
 
 **速くならない場合:**
 
-- 未定義の名前、名前の重複、構文エラーが残る編集。エラーを報告するのは 3 なので、約 0.35 秒かかる。
+- 未定義の名前、名前の重複、構文エラーが残る編集。エラーを報告するのは 3 なので、約 0.3 秒かかる。
 - `blood check FILE` で、std に同名のファイルがあるとき(例:`lib.blood`)。
 - std 自体を含むワークスペース。このリポジトリ自身も該当する。
 
 ## 手元で動かす
 
-コンパイル済みの v0.0.22 を使い、必要な部分だけを別フォルダーに写して作業します。16 GB のマシンでは、リポジトリ全体を読み込むとメモリ不足になりました。下の手順は Linux x86_64 で、新しい clone から実行して確かめたものです。どのブロックも、最初に clone したのと同じフォルダーから実行します。
+コンパイル済みの v0.0.23 を使い、必要な部分だけを別フォルダーに写して作業します。16 GB のマシンでは、リポジトリ全体を読み込むとメモリ不足になりました。下の手順は Linux x86_64 で、新しい clone から実行して確かめたものです。どのブロックも、最初に clone したのと同じフォルダーから実行します。
 
 取得と準備:
 
 ```bash
 git clone -b claude/practical-cray-mg79ze https://github.com/mizchi/blood.git blood-src
-mkdir seed && curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz | tar xz -C seed
+mkdir seed && curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz | tar xz -C seed
 mkdir -p stage/pkg stage/docs
 cp -r blood-src/std blood-src/compiler blood-src/package.blood stage/
 cp -r blood-src/pkg/binfmt blood-src/pkg/core blood-src/pkg/diff blood-src/pkg/verify stage/pkg/
@@ -71,46 +77,7 @@ cp -r blood-src/docs/features stage/docs/
 echo 'Workspace { members: ["std", "compiler", "pkg/*"] }' > stage/workspace.blood
 ```
 
-ビルドを通すパッチです。`625e8c7` の `compiler/runner/selected_test_exec.blood` は、引数の数が合わずコンパイルできません。本家の `4d71b37` は、このパッチなしでビルドできました。PR には入れていません。
-
-```bash
-cd stage && patch -p1 <<'EOF'
---- a/compiler/runner/selected_test_exec.blood
-+++ b/compiler/runner/selected_test_exec.blood
-@@ -761,9 +761,9 @@
-         tier, limit_ms, case_label, guard, sanitizer, cwd, mut batch_dir, mut host_env,
-     ) ?? return .None
-     let gib = test_jobserver_gib_per_worker(guard, sanitizer)
--    let rows = run_native_capture([cmd], 1, gib) ?? return .None
-+    let rows = run_native_capture([cmd], 1, gib, cwd, mut batch_dir) ?? return .None
-     if rows.len() != 1 { return .None }
--    let row = rows[0].clone()
-+    let row = rows[0].output.clone()
-     let slot = read_prop_slot(slot_path, nonce, seed, target_accepted, max_attempts, zero_probe)
-     std.os.unlink_quiet(slot_path)
-     .Some((row, slot))
-@@ -841,7 +841,7 @@
-             tier, t.limit_ms, "prop-$seq", guard, sanitizer, cwd, mut batch_dir, mut host_env,
-         ) ?? return TestObservation { stop: .Gap, ran: total_trial, detail: "cannot run native property test", ..out }
-         let (row, slot) = child
--        let res = c3_exit_outcome(row, "${row.stdout}${row.stderr}", row.elapsed_ms, t.limit_ms)
-+        let res = c3_exit_outcome(row, "${row.stdout}${row.stderr}", row.elapsed_ms, t.limit_ms, .Returned)
-         if res is .Refused {
-             return TestObservation { stop: .Gap, ran: total_trial, detail: "native test did not start", ..out }
-         }
-@@ -929,7 +929,7 @@
-                     )
-                     if iso is .Some(pair) {
-                         let (irow, islot) = pair
--                        let ires = c3_exit_outcome(irow, "${irow.stdout}${irow.stderr}", irow.elapsed_ms, t.limit_ms)
-+                        let ires = c3_exit_outcome(irow, "${irow.stdout}${irow.stderr}", irow.elapsed_ms, t.limit_ms, .Returned)
-                         if ires is .Pass && islot is .Some(ds) && ds.kind is .Done {
-                             if res is .Timeout {
-                                 total_trial += s.trial + ds.trial
-EOF
-```
-
-コンパイラのビルドと、それに対応する std の作成です。std は、同じビルドのコンパイラで作り直す必要があります。4 コアで約8分かかりました。
+コンパイラのビルドと、それに対応する std の作成です。std は、同じビルドのコンパイラで作り直す必要があります。4 コアで約6分かかりました。
 
 ```bash
 cd stage && ../seed/blood build --db ../stage-db blood.drive.main -o ../out/blood && ../out/blood build --std-store ../out/std-store
@@ -135,18 +102,20 @@ bash compare-routes.sh "$PWD/out/blood"
 
 ## 検証の状況
 
-- **結果の一致:** 27種類の編集で、終了コード、メッセージ、結果の head、保存されるカタログが完全な取り込みと同じでした。うち19種類が新しい経路を通ります。
-- **修正1:** `blood test compiler/own/` は 1,183 件すべて成功しました。
-- **修正2:** `compiler/store_v2/` と、`compiler/drive/` の `std_sysroot`、`session`、`lsp`、`qv2`、`profile`、`build`、`test_run`、`admit`、`query_v2_tests.blood`、それに `compiler/eval/vm_native_tear_tests.blood` を実行しました。23 件が失敗し、修正前のコードでも同じ 23 件が失敗します。
-- 触ったディレクトリの `blood check` は通り、変更した行への lint の指摘はありません。`tools/kaizen-check --strict` も通ります。
+すべて rebase 後のコードで確かめ直しました。
 
-失敗する 23 件の内訳:
+- **結果の一致:** 27種類の編集で、終了コード、メッセージ、結果の head、保存されるカタログが完全な取り込みと同じでした。うち15種類が修正2の経路を通ります。本家のコンパイラでは、この15種類はすべて完全な取り込みに落ちます。
+- **修正1:** `blood test compiler/own/` は 1,275 件すべて成功しました。
+- **修正2:** `compiler/store_v2/` と、`compiler/drive/` の `std_sysroot`、`session`、`lsp`、`qv2`、`profile`、`build`、`test_run`、`admit`、`query_v2_tests.blood`、それに `compiler/eval/vm_native_tear_tests.blood` を実行しました。11 件が失敗します。うち 10 件は本家の `d1e1043b` そのものでも失敗します。残る 1 件は 30 秒の制限をまたいで揺れるテストで、同じ条件で測ると、本家もこのブランチも 29〜33 秒でした。
+- `compiler/own/`、`compiler/store_v2/`、`compiler/drive/` の `blood check` は通り、`blood-dev ci ratchet-diff`(lint の比較)で新しい指摘は 0 件でした。`tools/kaizen-check --strict` も通ります。
+
+失敗する 11 件の内訳:
 
 | 件数 | 場所 | 原因 |
 |---|---|---|
-| 14 | `build/multi_target_tests.blood` | 未調査。テストを動かしている v0.0.22 を子プロセスとして起動するもの |
-| 4 | `profile`、`build`、`test_run`(2) | 30 秒の時間切れ |
+| 5 | `test_run`(2)、`vm_native_tear_tests.blood`、`profile`、`build` | 30 秒の時間切れ。このブランチで制限を 300 秒にすると5件とも通る |
 | 2 | `test_run/verdicts_tests.blood`(名前が `K2-03` で始まる) | 未調査 |
+| 1 | `build/multi_target_tests.blood`(umask のテスト) | 未調査 |
 | 1 | `build/product_tests.blood` | clang 18 が `#embed` に対応していない |
 | 1 | `session/stat_cache_tests.blood` | root で実行したため、読めないはずのファイルが読める |
 | 1 | `query_v2_tests.blood` | 写したワークスペースに `pkg/walk` がない |
@@ -155,23 +124,22 @@ bash compare-routes.sh "$PWD/out/blood"
 
 - リポジトリ全体での `blood check` と全テスト
 - macOS と Windows
-- 上に挙げた以外の `compiler/` のテストを、修正2のあとで実行すること
+- 上に挙げた以外の `compiler/` のテスト
 - 人によるコードレビュー
 
 ## 注意点
 
 - **メモリ:** `compiler/drive/` のテストをまとめて実行すると、16 GB ではメモリ不足で落ちます。ディレクトリごとに分け、`BLOOD_JOBS=3` を付けてください。1回あたり 3〜5 分です。
-- **ディスク:** `stage-db` は増え続け、この作業では 23 GB になりました。
+- **ディスク:** `stage-db` は増え続けます。上のテストを一通り動かすと約 9 GB、作業を続けると 23 GB になりました。
 - **既存テストの書き換え:** 修正2で、完全な取り込みを前提にしていた4件を変えました。うち2件(`lsp_tests.blood`、`staged_tests.blood`)は両方の経路を確かめます。
+- **次に本家へ追従するとき:** 衝突しやすいのは `QueryStd.overlay` と `import_query_batch` の引数です。本家が引数を足すと衝突します。テストでは、本家が `CliInvocation` の指定を変えたときに `staged_tests.blood` が衝突しました。
 
 ## 次に考えられること
 
 1. **PR #1 をどうするか:** コンパイラの2件は、ツールとは別の PR に分けられます。
-2. **本家の新しい版への追従:** 本家の `4d71b37` に試しに合わせると、修正2は3か所で衝突しました。`import.blood`、`execute.blood`、`model.blood` で、どれも本家が `overlay` と `import_query_batch` に引数 `test_paths` を足したためです。両方の変更を残せばよさそうですが、合わせた版のビルドとテストはしていません。
-3. **未修正の遅さとエラー:** `tools/slow-fuzz/issues/` に再現手順があります。
+2. **未修正の遅さとエラー:** `tools/slow-fuzz/issues/` に再現手順があります。どちらも `d1e1043b` で再現します。
    - `constant-chain.md`:定数の連鎖で、時間が長さの2乗になる
    - `loops-stack-overflow.md`:`for` が多く並ぶ関数でスタックがあふれる
-   - `answer-size-limit.md`:大きな関数が拒否される(直さないと決めたもの)
 
 ## 付録:比較スクリプト
 

@@ -29,9 +29,19 @@ priv fn esc_lanes16(x: simd<u8, 16>) -> simd<bool, 16> {
     (x < std.simd.u8x16.splat(32u8)) | (x == std.simd.u8x16.splat(34u8)) | (x == std.simd.u8x16.splat(92u8))
 }
 
-/// [[std.json.find_escape]] past its inline case: `bytes.len - from > 16`.
+/// [[std.json.find_escape]] past its inline case: `bytes.len - from > 16`, or any length on Wasm.
 @overflow(wrap)
 priv fn find_escape_wide(bytes: [u8], from: u64) -> u64 {
+    if std.os.target() is .Wasm {
+        let i: u64 = from
+        while bytes.len() >= 16 && i <= bytes.len() - 16 {
+            let m: u32 = esc_lanes16(std.simd.u8x16.load(bytes, i)).bitmask()
+            if m != 0 { return i + m.trailing_zeros().to_u64() }
+            i += 16
+        }
+        while i < bytes.len() && !needs_json_escape(bytes[i]) { i += 1 }
+        return i
+    }
     let n: u64 = bytes.len
     let at: u64 = from
     if n - at <= 32 {
@@ -88,7 +98,7 @@ pub fn std.json.find_escape(bytes: [u8], from: u64) -> u64 {
     let n: u64 = bytes.len
     if from >= n { return n }
     let rem: u64 = n - from
-    if rem <= 16 {
+    if rem <= 16 && !(std.os.target() is .Wasm) {
         if rem >= 8 {
             let h0: u64 = swar_esc(std.bytes.load_u64_le(bytes, from))
             if h0 != 0 { return from + (h0.trailing_zeros() >> 3) }
@@ -500,6 +510,27 @@ priv fn put_str_escaped(mut out: [u8], mut at: u64, src: [u8], esc0: u64) {
 /// Out-of-line slow path for [[put_str_bytes_at]]: handles `bytes.len > 32`, escapes, and truncation.
 @overflow(wrap)
 priv fn put_str_bytes_slow(mut out: [u8], pos: u64, bytes: [u8]) -> u64 {
+    if std.os.target() is .Wasm {
+        let at: u64 = pos
+        json_put_byte(mut out, mut at, '"')
+        let from: u64 = 0
+        loop {
+            let to: u64 = std.json.find_escape(bytes, from)
+            put_range(mut out, mut at, bytes, from, to)
+            if to >= bytes.len() { break }
+            let c: u8 = bytes[to]
+            let short: u8 = if c < ' ' { ESC_SHORT[c.to_u64()] } else { c }
+            if short != 0 {
+                put_range(mut out, mut at, ['\\', short], 0, 2)
+            } else {
+                let seq: [u8; 6] = ['\\', 'u', '0', '0', '0' | (c >> 4), std.enc.hex_digit_lower(c.to_u64())]
+                put_range(mut out, mut at, seq, 0, 6)
+            }
+            from = to + 1
+        }
+        json_put_byte(mut out, mut at, '"')
+        return at
+    }
     let at: u64 = pos
     if at >= out.len { sat_add_at(mut at, std.json.bytes_encoded_len(bytes)); return at }
     let n: u64 = bytes.len
@@ -525,6 +556,7 @@ priv fn put_str_bytes_slow(mut out: [u8], pos: u64, bytes: [u8]) -> u64 {
 /// Handles plain `<= 32` B strings inline with a single fused overlapping SWAR/SIMD scan-and-copy.
 @inline(always) @overflow(wrap)
 priv fn put_str_bytes_at(mut out: [u8], pos: u64, bytes: [u8]) -> u64 {
+    if std.os.target() is .Wasm { return put_str_bytes_slow(mut out, pos, bytes) }
     let n: u64 = bytes.len
     let out_n: u64 = out.len
     if n <= 32 && pos < out_n && out_n - pos >= n + 2 {

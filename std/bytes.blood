@@ -2004,6 +2004,7 @@ priv const UTF8_RUN_MAX: u64 = 65536u64;
 @overflow(wrap)
 @inline
 pub fn std.bytes.validate_utf8(bytes: [u8]) fails { std.Malformed } {
+    if std.os.target() is .Wasm { return validate_utf8_slow(bytes)? }
     if bytes.len <= 64u64 && is_ascii_short(bytes) { return };
     validate_utf8_slow(bytes)?
 }
@@ -2013,6 +2014,22 @@ pub fn std.bytes.validate_utf8(bytes: [u8]) fails { std.Malformed } {
 /// already-verified ASCII prefix offset to [[validate_utf8_nonascii]].
 @cold
 priv fn validate_utf8_slow(bytes: [u8]) fails { std.Malformed } {
+    if std.os.target() is .Wasm {
+        let n: u64 = bytes.len()
+        let at: u64 = 0
+        while at < n {
+            let b: u8 = bytes[at]
+            if b < 128u8 {
+                at = std.bytes.find_non_ascii(bytes, at, n)
+            } else if n - at >= 3 && b >= 0xe1u8 && b <= 0xecu8 && (bytes[at + 1] & 0xc0u8) == 128u8 && (bytes[at + 2] & 0xc0u8) == 128u8 {
+                // Most CJK text: a 3-byte scalar whose second byte has no special range.
+                at += 3
+            } else {
+                at += utf8_step_non_ascii(bytes, at, b)?
+            }
+        }
+        return
+    }
     let n: u64 = bytes.len;
     let at: u64 = if n > 64u64 && bytes[0u64] < 128u8 {
         skip_ascii_ge64(bytes)
@@ -2471,6 +2488,7 @@ priv fn eq_gt32(a: [u8], b: [u8]) -> bool {
 @inline
 @overflow(wrap)
 pub fn std.bytes.eq(a: [u8], b: [u8]) -> bool {
+    if std.os.target() is .Wasm { return eq_long(a, b) }
     let n: u64 = a.len()
     if n != b.len() {
         false
@@ -2653,6 +2671,20 @@ priv fn widen_u8x32(v: simd<u8, 32>) -> simd<i16, 16> {
 /// for `>= 512` bytes, and 64/32-byte bitmask popcount for remaining tails.
 @overflow(wrap)
 pub fn std.bytes.count_byte(d: [u8], c: u8) -> u64 {
+    if std.os.target() is .Wasm {
+        let n: u64 = d.len()
+        let k: u64 = 0
+        let at: u64 = 0
+        while n >= 16 && at <= n - 16 {
+            k += (std.simd.u8x16.load(d, at) == c).bitmask().popcount().to_u64()
+            at += 16
+        }
+        while at < n {
+            if d[at] == c { k += 1 }
+            at += 1
+        }
+        return k
+    }
     let n: u64 = d.len()
     if n < 32u64 {
         if n >= 16u64 {

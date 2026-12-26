@@ -1,6 +1,12 @@
 /// std.bytes's searching and slice word stores: match masks, a hit cursor, unaligned slice word
 /// stores, and the byte and substring finds, over `[u8]`. The buffer that holds the bytes and
 /// the reads that turn them into text are in `bytes.blood`; both files define `std.bytes.*`.
+///
+/// Every web page downloads its Wasm, so there a search is one short loop instead of the unrolled
+/// one. An `@inline` fast path hands Wasm straight to its slow path, which starts with that loop.
+/// Native builds drop both branches before LLVM. The Wasm branch calls only what the native path
+/// calls too: a function no native path reaches counts as an unknown callee, and a native caller
+/// then keeps the `@budget` check it could have dropped.
 namespace std;
 
 /// Unaligned little-endian two-, four-, and eight-byte word stores directly into `dst[at..at + width]`.
@@ -82,6 +88,16 @@ pub fn std.bytes.mask64_4(d: [u8], at: u64, a: u8, b: u8, c: u8, e: u8) -> u64
 /// hit, not a byte. Never reads past `to`.
 @overflow(wrap)
 pub fn std.bytes.find_non_ascii(d: [u8], from: u64, to: u64) -> u64 requires from <= to && to <= d.len ensures { r => r >= from && r <= to } {
+    if std.os.target() is .Wasm {
+        let at: u64 = from
+        while to >= 16 && at <= to - 16 {
+            let m: u32 = (std.simd.u8x16.load(d, at) >= 128u8).bitmask()
+            if m != 0 { return at + m.trailing_zeros().to_u64() }
+            at += 16
+        }
+        while at < to && d[at] < 128u8 { at += 1 }
+        return at
+    }
     let n: u64 = to - from;
     let sub: [u8] = d[from..to];
     let at: u64 = 0u64;
@@ -448,6 +464,13 @@ pub fn std.bytes.find_any2(haystack: [u8], a: u8, b: u8) -> Option<u64> {
 /// (which uses it for equal-length slices of any length).
 @overflow(wrap)
 priv fn common_prefix_len_long(a: [u8], b: [u8]) -> u64 {
+    if std.os.target() is .Wasm {
+        let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+        let at: u64 = 0
+        while n >= 16 && at <= n - 16 && (std.simd.u8x16.load(a, at) != std.simd.u8x16.load(b, at)).bitmask() == 0 { at += 16 }
+        while at < n && a[at] == b[at] { at += 1 }
+        return at
+    }
     let n: u64 = if a.len < b.len { a.len } else { b.len }
     let sa: [u8] = a[0u64..n]
     let sb: [u8] = b[0u64..n]
@@ -574,6 +597,7 @@ priv fn find_simd_prefix(buf: [u8], from: u64, mid_to: u64, a: u8, b: u8, c: u8)
 @inline(always)
 @overflow(wrap)
 pub fn std.bytes.find_byte(buf: [u8], from: u64, to: u64, needle: u8) -> u64 requires from <= to && to <= buf.len ensures { r => r >= from && r <= to } {
+    if std.os.target() is .Wasm { return find_byte_wide(buf, from, to, needle) }
     let rem: u64 = to - from;
     if rem < 16u64 {
         find_byte_near(buf, from, to, needle)
@@ -613,9 +637,19 @@ pub fn std.bytes.find_byte(buf: [u8], from: u64, to: u64, needle: u8) -> u64 req
 
 /// Out-of-line continuation for `find_byte` after the three inline 32-byte probes covering
 /// `[from, from + 96)` missed (`to - from > 128`), starting [[find_mid_rest]] at `from + 96`
-/// and handing `to - from > FIND_BYTE_MID_LIMIT` to [[find_byte_far]].
+/// and handing `to - from > FIND_BYTE_MID_LIMIT` to [[find_byte_far]]. On Wasm this is the whole search, for any length.
 @overflow(wrap)
-priv fn find_byte_wide(buf: [u8], from: u64, to: u64, needle: u8) -> u64 requires from <= to && to - from > 128u64 && to <= buf.len {
+priv fn find_byte_wide(buf: [u8], from: u64, to: u64, needle: u8) -> u64 requires from <= to && to <= buf.len {
+    if std.os.target() is .Wasm {
+        let at: u64 = from
+        while to >= 16 && at <= to - 16 {
+            let m: u32 = (std.simd.u8x16.load(buf, at) == needle).bitmask()
+            if m != 0 { return at + m.trailing_zeros().to_u64() }
+            at += 16
+        }
+        while at < to && buf[at] != needle { at += 1 }
+        return at
+    }
     let rem: u64 = to - from;
     let mid_to: u64 = if rem > FIND_BYTE_MID_LIMIT { from + FIND_BYTE_MID_LIMIT } else { to };
     let r: u64 = find_mid_rest(buf[0..mid_to], from + 96u64, needle, needle, needle);
@@ -931,6 +965,23 @@ pub fn std.bytes.find(buf: [u8], from: u64, to: u64, needle: [u8]) -> u64 requir
 @inline(never)
 @overflow(wrap)
 priv fn find_in_slice(sub: [u8], needle: [u8]) -> u64 {
+    if std.os.target() is .Wasm {
+        let m: u64 = needle.len()
+        let n: u64 = sub.len()
+        if m == 0 { return 0 }
+        if n < m { return n }
+        let starts: u64 = n - m + 1
+        let at: u64 = 0
+        let rejects: u64 = 0
+        loop {
+            at = std.bytes.find_byte(sub, at, starts, needle[0])
+            if at == starts { return n }
+            if std.bytes.eq(sub[at..at + m], needle) { return at }
+            at += 1
+            rejects += 1
+            if should_use_two_way(rejects, m, at) { return at + find_two_way(sub[at..n], needle) }
+        }
+    }
     let m: u64 = needle.len()
     if m == 0u64 { return 0u64 }
     let n: u64 = sub.len()

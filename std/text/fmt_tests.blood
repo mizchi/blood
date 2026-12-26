@@ -442,3 +442,13 @@ test "push_u64_pad_start zero-pad, short UTF-8 pad, and quoted SWAR/chunk bounda
         assert pq.len() >= 10u64 && pq.byte(0u64) == 34u8 && pq.byte(pq.len() - 1u64) == 34u8
     }
 }
+
+test "write_decimal leaves the slice alone when at is past its end, up to u64.MAX" {
+    for at in [4u64, 5u64, std.u64.MAX - 1, std.u64.MAX] {
+        for x in [7u64, 42u64, 12345u64, 1234567890123u64, std.u64.MAX] {
+            let buf: [u8; 4] = [170u8; 4]
+            let _ = std.text.write_decimal(mut buf, at, x)
+            assert buf == [170u8; 4]
+        }
+    }
+}

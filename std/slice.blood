@@ -114,7 +114,13 @@ pub fn std.slice.copy_bytes(mut dst: [u8], src: [u8]) -> u64 {
 /// inline for `< 32`-byte copies without duplicating the SIMD loop at call sites.
 @overflow(wrap)
 priv fn copy_bytes_bulk(mut dst: [u8], src: [u8], n: u64) {
-    if n < 32u64 || n > dst.len || n > src.len { return }
+    if n > dst.len || n > src.len { return }
+    if std.os.target() is .Wasm {
+        // LLVM turns this into one `memory.copy`.
+        for i in 0..n { dst[i] = src[i] }
+        return
+    }
+    if n < 32u64 { return }
     let i: u64 = 0u64
     if n >= 64u64 {
         let end64: u64 = n - 64u64
@@ -142,7 +148,7 @@ priv fn copy_bytes_bulk(mut dst: [u8], src: [u8], n: u64) {
 @overflow(wrap)
 priv fn copy_bytes_upto(mut dst: [u8], src: [u8], n: u64) {
     if n > dst.len || n > src.len { return }
-    if n >= 32u64 {
+    if n >= 32u64 || std.os.target() is .Wasm {
         copy_bytes_bulk(mut dst, src, n)
     } else if n >= 16u64 {
         let tail: u64 = n - 16u64

@@ -1,0 +1,127 @@
+namespace blood.link;
+
+/// Row `6` of a fixture's types: `enum Pick { Off, On(bool) }`, ref `1` of every unit.
+priv const KNT_PICK: u32 = 6
+
+priv fn knt_noms() -> Map<LayoutId, NominalLayout> {
+    let id = layout_id_content(osk_h(77))
+    let on = compiler.BirField { name: "0", ty: 1 }
+    let noms = osk_noms()
+    noms.insert(id, .Enum { id, variants: [
+        compiler.BirVariantDef { name: "Off", fields: [], field_ranges: [] },
+        compiler.BirVariantDef { name: "On", fields: [on], field_ranges: [.None] },
+    ], group: [id], types: [.Enum { def: 0 }, .Bool], defs: [id] })
+    noms
+}
+
+/// Unit `id`, whose refs are itself, `Pick` and then `callees`.
+priv fn knt_lu(id: u64, f: compiler.BirFunction, callees: Vec<u64>) -> LinkUnit fails { std.Malformed } {
+    let refs: Vec<blood.Hash> = [osk_h(77)]
+    for c in callees { refs.push(osk_h(c)) }
+    let lu = osk_lu(osk_h(id), "app.f$id", f, refs)?
+    lu.unit.types.push(.Enum { def: 1 })
+    lu
+}
+
+/// `fn show(p: Pick) { match p { On(_) => deep(), Off => () } }`
+priv fn knt_show() -> compiler.BirFunction {
+    osk_fn([(.ParamBorrow, KNT_PICK)], 1, [KNT_PICK, 4, 0, 0], 0, [
+        osk_block(0, [osk_copy(0, 0), osk_op(.ExtractEnumTag { dst: 1, enum_hash: 1, src: 0 })], .Switch { discr: 1, discr_ty: .U64, cases: [compiler.BirSwitchCase { case: 1, block: 1 }], default_bb: 2 }),
+        osk_block(1, [osk_call(2, 2, [])], osk_jump(2)),
+        osk_block(2, [osk_unit(3)], osk_ret(3)),
+    ])
+}
+priv fn knt_deep() -> compiler.BirFunction { osk_fn([], 0, [0], 0, [osk_block(0, [osk_unit(0)], osk_ret(0))]) }
+/// `show(r)`, through ref `2`.
+priv fn knt_pass(r: u32) -> compiler.BirInst { osk_op(.Call { dst: 1, callee: 2, args: [.ByValue { reg: r, convention: .Read }] }) }
+/// A program root that shows `Off`, and `On(true)` too when `both`.
+priv fn knt_main(both: bool) -> compiler.BirFunction {
+    let insts: Vec<compiler.BirInst> = [osk_op(.MakeEnum { dst: 0, enum_hash: 1, variant_idx: 0, fields: [] }), knt_pass(0)]
+    if both {
+        insts.push(osk_op(.Const { dst: 2, value: .Bool { value: true } }))
+        insts.push(osk_op(.MakeEnum { dst: 3, enum_hash: 1, variant_idx: 1, fields: [2] }))
+        insts.push(knt_pass(3))
+    }
+    osk_fn([], 0, [KNT_PICK, 0, 2, KNT_PICK], 0, [osk_block(0, move insts, osk_ret(1))])
+}
+/// `[show, deep, main]` with `roots` entered from outside, and what the pass touched.
+priv fn knt_run(both: bool, roots: Vec<u64>) -> (Vec<LinkUnit>, Vec<u64>) fails { std.Malformed } {
+    let units: Vec<LinkUnit> = [knt_lu(1, knt_show(), [2])?, knt_lu(2, knt_deep(), [])?, knt_lu(3, knt_main(both), [1])?]
+    let touched = cut_never_run(mut units, roots, [], knt_noms())
+    (move units, move touched)
+}
+
+test "an arm for a variant nobody makes is emptied, and its switch jumps to the arm left" {
+    let (units, touched) = knt_run(false, [2])?
+    assert touched == [0]
+    let d = osk_decode(units[0]) ?? fail std.Malformed { at: 0 }
+    assert d.function.blocks[0].term is .Jump { target: 2 }
+    assert d.function.blocks[1].insts.len() == 0 && d.function.blocks[1].term is .Trap { kind: .AssertionFailed, .. }
+    assert d.function.blocks[2].insts.len() == 1
+    assert d.frames.blocks[0].edges.len() == 1
+    assert !(units[0].unit.hash == osk_h(1))
+}
+
+test "a variant made anywhere, or a type the outside may pass in, keeps every arm" {
+    let (_, made) = knt_run(true, [2])?
+    assert made == []
+    let (_, passed) = knt_run(false, [0, 2])?
+    assert passed == []
+}
+
+/// Moves register `r` into slot `s`.
+priv fn knt_fill(s: u32, r: u32) -> compiler.BirInst {
+    compiler.BirInst { ownership: .Some(.Fill { access: osk_root(s), src: .Consume { reg: r } }), origin: .None, op: .StorePlace { place: compiler.BirPlace { root: s, projections: [] }, src: r }, body_start: 0, body_len: 0 }
+}
+
+/// `fn keep(on: bool, t: str) { let s: str; if on { s = t.clone() }; drop s }`: `s` is `Maybe` where the arms meet.
+priv fn knt_sized() -> compiler.BirFunction {
+    let f = osk_fn([(.ParamSink, 2), osk_pb(), (.Local, 1)], 2, [2, 1, 0], 0, [
+        osk_block(0, [osk_copy(0, 0)], osk_branch(0, 1, 2)),
+        osk_block(1, [osk_copy(1, 1), knt_fill(2, 1)], osk_jump(2)),
+        osk_block(2, [osk_drop(2), osk_unit(2)], osk_ret(2)),
+    ])
+    let c = f.counted.take() ?? return f
+    c.slots[2].needs_zero = true
+    c.blocks[1].insts[1] = compiler.InstOwnership { dead_uses: [1], single_use_dead: [1], unused_def: .None, changes: [compiler.SlotChange { slot: 2, state: .Init }] }
+    c.blocks[2].entry[2] = .Maybe
+    f.counted = .Some(move c)
+    f
+}
+
+test "a parameter that is always one constant decides its branch, and a drop of the slot it left empty goes" {
+    for on in [false, true] {
+        let call = osk_op(.Call { dst: 1, callee: 2, args: [.ByValue { reg: 0, convention: .Move }, .ByPlace { place: compiler.BirPlace { root: 0, projections: [] }, convention: .Read }] })
+        let main = osk_fn([osk_pb()], 1, [2, 0], 0, [osk_block(0, [osk_op(.Const { dst: 0, value: .Bool { value: on } }), call], osk_ret(1))])
+        let units: Vec<LinkUnit> = [knt_lu(1, knt_sized(), [])?, knt_lu(3, main, [1])?]
+        assert cut_never_run(mut units, [1], [], knt_noms()) == [0]
+        let d = osk_decode(units[0]) ?? fail std.Malformed { at: 0 }
+        let c = d.function.counted ?? fail std.Malformed { at: 1 }
+        assert d.function.blocks[0].term is .Jump { target } && target == if on { 1 } else { 2 }
+        assert d.function.blocks[2].insts.len() == if on { 2 } else { 1 }
+        assert c.blocks[2].insts.len() == d.function.blocks[2].insts.len() && d.frames.blocks[2].insts.len() == c.blocks[2].insts.len()
+        assert if on { c.blocks[2].entry[2] is .Init } else { c.blocks[2].entry[2] is .Uninit }
+    }
+}
+
+/// `fn per(n: u64) -> u64 { if n != 0 { n / n } else { 0 } }`, whose division relies on the branch.
+priv fn knt_per() -> compiler.BirFunction {
+    let zero = compiler.BirLiteral.Scalar { scalar: .U64, bits: 0 }
+    osk_fn([(.ParamSink, 4)], 1, [4, 4, 2, 4, 4], 4, [
+        osk_block(0, [osk_copy(0, 0), osk_op(.Const { dst: 1, value: zero }), osk_op(.Binary { dst: 2, operand_ty: 4, op: .Ne, lhs: 0, rhs: 1 })], osk_branch(2, 1, 2)),
+        osk_block(1, [osk_op(.Binary { dst: 3, operand_ty: 4, op: .IntDivNonZero, lhs: 0, rhs: 0 })], osk_ret(3)),
+        osk_block(2, [osk_op(.Const { dst: 4, value: zero })], osk_ret(4)),
+    ])
+}
+
+test "a branch that proves a divisor stays over its emptied arm" {
+    let main = osk_fn([], 0, [4, 4], 4, [osk_block(0, [
+        osk_op(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 7 } })
+        osk_op(.Call { dst: 1, callee: 2, args: [.ByValue { reg: 0, convention: .Move }] })
+    ], osk_ret(1))])
+    let units: Vec<LinkUnit> = [knt_lu(1, knt_per(), [])?, knt_lu(3, main, [1])?]
+    assert cut_never_run(mut units, [1], [], knt_noms()) == [0]
+    let d = osk_decode(units[0]) ?? fail std.Malformed { at: 0 }
+    assert d.function.blocks[0].term is .Branch { then_bb: 1, else_bb: 2, .. }
+    assert d.function.blocks[2].insts.len() == 0 && d.function.blocks[2].term is .Trap { .. }
+}

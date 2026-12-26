@@ -124,6 +124,18 @@ priv fn push_static_slice(mut s: str, table: view str, from: u64, to: u64) {
 /// force-inlined into every shard that formats an integer.
 @overflow(wrap)
 priv fn push_u64_large(mut s: str, x: u64) {
+    if std.os.target() is .Wasm {
+        let digits: [u8; 20] = [0u8; 20]
+        let at: u64 = 20
+        let v: u64 = x
+        loop {
+            at -= 1
+            digits[at] = '0' + (v % 10).to_u8()
+            v = v / 10
+            if v == 0 { break }
+        }
+        return s.push(raw_str_view(digits[at..20]))
+    }
     if x >= 10000000000000000u64 {
         let buf: [u8; 32] = [0u8; 32]
         let hi4_ascii: u32 = swar_write_20(mut buf, x)
@@ -150,6 +162,7 @@ priv fn push_u64_large(mut s: str, x: u64) {
 @inline
 @overflow(wrap)
 pub fn std.text.push_u64(mut s: str, x: u64) {
+    if std.os.target() is .Wasm { return push_u64_large(mut s, x) }
     if x < 100u64 {
         let p: u64 = x << 1u64
         let lo: u64 = if x < 10u64 { p + 1u64 } else { p }
@@ -249,6 +262,16 @@ priv fn write_decimal_short(mut out: [u8], at: u64, x: u64, dlen: u64) -> u64 {
     let end: u64 = at + dlen;
     if at >= out.len { return end };
     let rem: u64 = out.len - at;
+    if std.os.target() is .Wasm {
+        let i: u64 = dlen
+        let v: u64 = x
+        while i > 0 {
+            i -= 1
+            if i < rem { out[at + i] = '0' + (v % 10).to_u8() }
+            v = v / 10
+        }
+        return end
+    }
     if rem < dlen && rem <= 8u64 {
         let q: u64 = x / DEC_POW10[dlen - rem];
         let w: u64 = swar_pack_8(q.to_u32()) >> ((8u64 - rem) << 3u64);
@@ -405,6 +428,7 @@ priv fn write_decimal_mid_small(mut out: [u8], at: u64, x: u64) -> u64 {
 @overflow(wrap)
 priv fn write_decimal_fit20(mut out: [u8], at: u64, x: u64, spare: bool) -> u64
     requires at <= out.len && out.len - at >= 20u64 {
+    if std.os.target() is .Wasm { return write_decimal_short(mut out, at, x, std.text.decimal_len(x)) }
     if x >= 10000000000000000u64 {
         let hi4: u32 = (x / 10000000000000000u64).to_u32();
         let off: u64 = hi4_leading_zeros(hi4);
@@ -458,6 +482,7 @@ priv fn write_i64_fit21(mut out: [u8], at: u64, x: i64) -> u64
 @inline
 @overflow(wrap)
 pub fn std.text.write_decimal(mut out: [u8], at: u64, x: u64) -> u64 {
+    if std.os.target() is .Wasm { return write_decimal_short(mut out, at, x, std.text.decimal_len(x)) }
     if at <= out.len && out.len - at >= 20u64 {
         return write_decimal_fit20(mut out, at, x, false)
     };
@@ -510,6 +535,10 @@ pub fn std.text.i64_len(x: i64) -> u64 {
 /// stack-buffered SSO paths with zero Arena or intermediate heap allocations.
 @overflow(wrap)
 pub fn std.text.push_i64(mut s: str, x: i64) {
+    if std.os.target() is .Wasm {
+        if x < 0 { s.push("-") }
+        return s.push_u64(std.i64.unsigned_abs(x))
+    }
     if x < 0 {
         let mag: u64 = std.i64.unsigned_abs(x);
         if mag >= 10000000000000000u64 {

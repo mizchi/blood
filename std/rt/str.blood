@@ -272,6 +272,15 @@ priv fn str_store_u32(p: u64, off: u64, w: u64) {
 @inline(always)
 @overflow(wrap)
 priv fn str_small_word(src: u64, at: u64, k: u64) -> u64 {
+    if std.os.target() is .Wasm {
+        let w: u64 = 0
+        let i: u64 = k
+        while i > 0 {
+            i -= 1
+            w = (w << 8) | rt_load_u8(src, at + i).to_u64()
+        }
+        return w
+    }
     if k >= 8u64 { rt_load_u64(src, at) }
     else if k == 0u64 { 0u64 }
     else if k >= 4u64 { str_load_u32(src, at) | (str_load_u32(src, at + k - 4u64) << ((k - 4u64) << 3u64)) }
@@ -435,7 +444,7 @@ priv fn str_join_alloc(p: u64, n: u64, q: u64, m: u64, site: u64) -> str {
 @inline(always)
 @overflow(wrap)
 priv fn str_copy_to(dst: u64, src: u64, n: u64) {
-    if n > 32u64 {
+    if n > 32u64 || std.os.target() is .Wasm {
         rt_memcpy(dst, 0u64, src, 0u64, n)
     } else if n >= 16u64 {
         rt_store_u64(dst, 0u64, rt_load_u64(src, 0u64));

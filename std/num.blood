@@ -326,6 +326,7 @@ priv fn hash_bytes(s: str) -> u64 {
 @inline
 @overflow(wrap)
 priv fn str_eq(a: str, b: str) -> bool {
+    if std.os.target() is .Wasm { return a == b }
     let n: u64 = a.len
     if n != b.len {
         false

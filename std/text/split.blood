@@ -58,6 +58,17 @@ priv fn find_sep_end(s: str, start: u64, to: u64, sep: str, single: bool, b: u8)
 /// Every cut is a UTF-8 scalar boundary because `b < 0x80` never appears inside a multi-byte scalar.
 @overflow(wrap)
 priv fn split_single_byte(s: str, b: u8, n: u64, first: u64) -> Vec<str> requires b < 0x80u8 {
+    if std.os.target() is .Wasm {
+        let sb: [u8] = s
+        let parts: Vec<str> = Vec.with_capacity(std.bytes.count_byte(sb, b) + 1)
+        let start: u64 = 0
+        loop {
+            let end: u64 = std.bytes.find_byte(sb, start, sb.len(), b)
+            parts.push(raw_str_view(sb[start..end]))
+            if end == sb.len() { return parts }
+            start = end + 1
+        }
+    }
     let sb: [u8] = s
     let start: u64 = first + 1u64
     let rest: u64 = n - start
